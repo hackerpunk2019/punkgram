@@ -106,7 +106,7 @@ def save_options():
 )
 @click.pass_context
 def cli(ctx):
-    """PunkGram v0.4.2-test — HackerPunk Telegram OSINT Toolkit.
+    """PunkGram v0.5.0-test — HackerPunk Telegram OSINT Toolkit.
 
     \b
     Avvio semplice:  python punkgram.py
