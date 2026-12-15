@@ -47,34 +47,26 @@ IMPLEMENTED in v0.4
 [x] Sherlock pivot module
 [x] Monoforum demotion / pick remap
 
+IMPLEMENTED in v0.5.0 (engineering + intel)
+------------------------------------------
+[x] Git repair / sync to hackerpunk2019/punkgram
+[x] CI GitHub Actions + pytest (input_gate, packs, slug, confidence)
+[x] CLI package split (cli/slug, common, menu, runners)
+[x] people_hunt package (engine + paths_filters)
+[x] ChannelParticipantsMentions / Recent / Contacts
+[x] messages.Search keyword on channel (flood-skip)
+[x] Forward-chain edges in HTML graph (+ counts)
+[x] PDF dossier + STIX-lite export (Pro base)
+
 NEXT ITERATIONS
 ---------------
-P1  ChannelParticipantsMentions / Recent / Contacts
-    - sometimes expose subsets different from Search("")
-
-P2  messages.Search + SearchGlobal
-    - keywords on channel / global: admin usernames, "admin", signatures
-
+P2  messages.SearchGlobal (rate-limit aware, optional flag)
 P2  channels.GetAdminLog  (admin-only)
-    - audit log: join/leave, promote, title change
-
 P2  stories.GetPeerStories / GetStoriesByID
-    - if the channel publishes stories, author/viewer leaks are rarely useful
-
-P3  External OSINT (non-MTProto)
-    - TGStat / Telemetr / TGHunt / Combot API mirrors
-    - Google/dork: "NoName057" site:t.me OR site:tgstat.com
-    - mirror bot usernames from bio → secondary pivots
-
-P3  Forward-chain graph
-    - map channels that forward / are forwarded from
-    - affiliate channel clusters → often share admins
-
+P3  External OSINT (TGStat / Telemetr / dork) behind --external
 P3  Username history / resurrection
-    - fragment.com, usernames.buzz, telescan — abandoned usernames
-
 P3  Profile photo CV / EXIF cross-match
-    - media module already exists; link face/hash to suspicious admin profile photos
+P3  Multi-session pool wizard + watchlist scheduler
 
 HARD LIMITS (Telegram)
 ----------------------

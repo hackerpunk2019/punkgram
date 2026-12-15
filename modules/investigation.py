@@ -437,6 +437,42 @@ async def investigate_known_target(
     )
     artifacts["dossier_md"] = str(md)
 
+    # PDF + STIX-lite (Pro base export)
+    try:
+        from modules.pdf_export import export_dossier_pdf, export_stix_lite
+
+        fwd_n = None
+        if artifacts.get("graph"):
+            try:
+                gpath = Path(artifacts["graph"])
+                candidates = [
+                    gpath.with_suffix(".graph.json"),
+                    Path(str(gpath).replace("_graph.html", "_graph.graph.json")),
+                    gpath.with_suffix(".json"),
+                ]
+                for gj in candidates:
+                    if gj.exists():
+                        gdata = json.loads(gj.read_text(encoding="utf-8"))
+                        fwd_n = (gdata.get("stats") or {}).get("forward_chain_channels")
+                        break
+            except Exception:
+                fwd_n = None
+        pdf_path = export_dossier_pdf(
+            md,
+            title=f"PunkGram dossier — {target}",
+            meta={"target": target, "created_at": created, "forward_chain_channels": fwd_n},
+        )
+        artifacts["dossier_pdf"] = str(pdf_path)
+        stix_path = export_stix_lite(
+            people or [],
+            dest=case_dir / "dossier_stix_lite.json",
+            target=target,
+        )
+        artifacts["stix_lite"] = str(stix_path)
+        steps.append("pdf_export")
+    except Exception as e:
+        notes.append(f"pdf_export: {type(e).__name__}: {e}")
+
     if run_pivot is None:
         run_pivot = ui.prompt_yes_no(i18n.t("inv_offer_pivot"), default=False)
     if run_pivot:

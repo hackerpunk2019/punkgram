@@ -109,16 +109,45 @@ def graph_from_people_hunt(report: dict) -> dict:
         _add_edge(edges, seed_id, pid, relation=rel, note=",".join(str(s) for s in sources[:4]))
 
     fwd = report.get("forwards") or {}
+    chain_channels = []
     for c in fwd.get("channels") or []:
         cid = _nid("ch", c.get("id") or c.get("username") or c.get("title"))
+        count = int(c.get("forward_count") or 1)
         _add_node(
             nodes,
             cid,
             label=_label_channel(c),
             kind="channel",
-            meta={"id": c.get("id"), "username": c.get("username"), "title": c.get("title")},
+            meta={
+                "id": c.get("id"),
+                "username": c.get("username"),
+                "title": c.get("title"),
+                "forward_count": count,
+            },
         )
-        _add_edge(edges, seed_id, cid, relation="forward_from", note="forward source channel")
+        # Forward-chain: seed ← source channel (affiliate cluster)
+        _add_edge(
+            edges,
+            cid,
+            seed_id,
+            relation="forward_chain",
+            note=f"forwarded×{count} into seed",
+        )
+        _add_edge(
+            edges,
+            seed_id,
+            cid,
+            relation="forward_from",
+            note=f"source channel (×{count})",
+        )
+        chain_channels.append(
+            {
+                "id": c.get("id"),
+                "username": c.get("username"),
+                "title": c.get("title"),
+                "forward_count": count,
+            }
+        )
 
     for g in (report.get("homonym_replies") or {}).get("homonym_groups") or []:
         gid = _nid("ch", g.get("id") or g.get("username") or g.get("title"))
@@ -131,12 +160,25 @@ def graph_from_people_hunt(report: dict) -> dict:
         )
         _add_edge(edges, seed_id, gid, relation="homonym", note="similar title / discussion")
 
-    return _finalize(
+    graph = _finalize(
         nodes,
         edges,
         title=f"People-hunt — {_label_channel(ch) if ch else report.get('queried_target')}",
         howto_key="people",
     )
+    # Attach forward-chain summary for dossier / PDF
+    graph["forward_chain"] = {
+        "seed": {
+            "id": ch.get("id"),
+            "title": ch.get("title"),
+            "username": ch.get("username"),
+        },
+        "channels": sorted(chain_channels, key=lambda x: -int(x.get("forward_count") or 0)),
+        "forwards_found": fwd.get("forwards_found"),
+        "messages_checked": fwd.get("messages_checked"),
+    }
+    graph["stats"]["forward_chain_channels"] = len(chain_channels)
+    return graph
 
 
 def graph_from_channel_intel(report: dict) -> dict:

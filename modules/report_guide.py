@@ -74,6 +74,10 @@ def confidence_of(person: dict) -> str:
         "admins_filter",
         "bots_filter",
         "linked_discussion",
+        "mentions_filter",
+        "recent_filter",
+        "contacts_filter",
+        "msg_search",
     }:
         return "medium"
     return "low"

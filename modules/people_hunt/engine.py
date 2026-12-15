@@ -732,22 +732,31 @@ async def hunt_forwards(
                 )
                 try:
                     ent = await client.get_entity(from_id)
-                    chans[cid or ent.id] = {
+                    key = cid or ent.id
+                    prev = chans.get(key) or {
                         "id": getattr(ent, "id", cid),
                         "title": getattr(ent, "title", None) or from_name,
                         "username": getattr(ent, "username", None),
                         "source": f"forward:msg{msg.id}",
                         "role": "channel/chat",
+                        "forward_count": 0,
                     }
+                    prev["forward_count"] = int(prev.get("forward_count") or 0) + 1
+                    prev["title"] = prev.get("title") or getattr(ent, "title", None) or from_name
+                    prev["username"] = prev.get("username") or getattr(ent, "username", None)
+                    chans[key] = prev
                 except Exception:
                     if cid:
-                        chans[cid] = {
+                        prev = chans.get(cid) or {
                             "id": cid,
                             "title": from_name,
                             "username": None,
                             "source": f"forward:msg{msg.id}",
                             "role": "channel/chat",
+                            "forward_count": 0,
                         }
+                        prev["forward_count"] = int(prev.get("forward_count") or 0) + 1
+                        chans[cid] = prev
             elif from_name:
                 # Hidden forward — keep as note stub (no id)
                 out["errors"].append(
@@ -1002,6 +1011,8 @@ async def gather_people_hunt(
         "invite_peek": {},
         "invite_peek_advanced": {},
         "admins_bots": {},
+        "extra_filters": {},
+        "message_search": {},
         "alphabet_search": {},
         "linked_discussion": {},
         "contacts_searches": [],
@@ -1185,9 +1196,64 @@ async def gather_people_hunt(
             report["notes"].append(f"Admins filter OK → {len(ab['admins'])} staff.")
         if ab["bots"]:
             report["notes"].append(f"Bots filter OK → {len(ab['bots'])} bot.")
+
+        # 3b) Mentions / Recent / Contacts participant filters
+        ui.progress("[3b/10] Mentions / Recent / Contacts filters…")
+        from modules.people_hunt.paths_filters import (
+            default_search_keywords,
+            hunt_channel_message_search,
+            hunt_extra_participant_filters,
+        )
+
+        extra = await hunt_extra_participant_filters(client, entity, max_count=80)
+        report["extra_filters"] = {
+            "mentions_count": len(extra.get("mentions_filter") or []),
+            "recent_count": len(extra.get("recent_filter") or []),
+            "contacts_count": len(extra.get("contacts_filter") or []),
+            "errors": extra.get("errors") or {},
+        }
+        for key in ("mentions_filter", "recent_filter", "contacts_filter"):
+            rows = extra.get(key) or []
+            report["api_status"][key] = (
+                f"ok:{len(rows)}" if rows else (extra.get("errors") or {}).get(key, "empty")
+            )
+            for row in rows:
+                _merge_person(store, row)
+        if extra.get("people"):
+            report["notes"].append(
+                f"Extra filters → {len(extra['people'])} identità "
+                f"(mentions/recent/contacts)."
+            )
+
+        # 3c) Channel-local keyword Search (admin/contact tokens)
+        ui.progress("[3c/10] Channel message Search (keywords)…")
+        kw = default_search_keywords(
+            report["channel"].get("title"), report["channel"].get("about")
+        )
+        msg_search = await hunt_channel_message_search(client, entity, kw)
+        report["message_search"] = {
+            "queries": msg_search.get("queries") or [],
+            "people_count": len(msg_search.get("people") or []),
+            "errors": msg_search.get("errors") or [],
+        }
+        report["api_status"]["message_search"] = (
+            f"ok:{len(msg_search.get('people') or [])}"
+            if msg_search.get("people")
+            else ("errors" if msg_search.get("errors") else "empty")
+        )
+        for row in msg_search.get("people") or []:
+            _merge_person(store, row)
+        if msg_search.get("people"):
+            report["notes"].append(
+                f"Message Search → {len(msg_search['people'])} user da keyword canale."
+            )
     else:
         report["api_status"]["admins_filter"] = "skipped_not_channel"
         report["api_status"]["bots_filter"] = "skipped_not_channel"
+        report["api_status"]["mentions_filter"] = "skipped_not_channel"
+        report["api_status"]["recent_filter"] = "skipped_not_channel"
+        report["api_status"]["contacts_filter"] = "skipped_not_channel"
+        report["api_status"]["message_search"] = "skipped_not_channel"
 
     # 4) Alphabet search probe
     ui.progress("[4/10] Alphabet search probe…")
