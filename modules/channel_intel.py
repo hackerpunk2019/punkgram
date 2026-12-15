@@ -37,6 +37,15 @@ from client import resolve_entity
 
 import i18n
 import ui
+from modules.channel_geo import apply_geo_to_channel
+
+
+def _geo_kv(ch: dict) -> str | None:
+    from modules.channel_geo import format_geo_label
+
+    if not ch.get("geo"):
+        apply_geo_to_channel(ch)
+    return format_geo_label(ch)
 
 console = Console()
 
@@ -292,21 +301,23 @@ async def gather_channel_intel(
     fc = full.full_chat
     about = getattr(fc, "about", None) or ""
 
-    report["channel"] = {
-        "id": entity.id,
-        "access_hash": getattr(entity, "access_hash", None),
-        "title": entity.title,
-        "username": entity.username,
-        "megagroup": bool(entity.megagroup),
-        "broadcast": bool(entity.broadcast),
-        "verified": bool(getattr(entity, "verified", False)),
-        "scam": bool(getattr(entity, "scam", False)),
-        "fake": bool(getattr(entity, "fake", False)),
-        "participants_count": getattr(fc, "participants_count", None),
-        "online_count": getattr(fc, "online_count", None),
-        "about": about,
-        "linked_chat_id": getattr(fc, "linked_chat_id", None),
-    }
+    report["channel"] = apply_geo_to_channel(
+        {
+            "id": entity.id,
+            "access_hash": getattr(entity, "access_hash", None),
+            "title": entity.title,
+            "username": entity.username,
+            "megagroup": bool(entity.megagroup),
+            "broadcast": bool(entity.broadcast),
+            "verified": bool(getattr(entity, "verified", False)),
+            "scam": bool(getattr(entity, "scam", False)),
+            "fake": bool(getattr(entity, "fake", False)),
+            "participants_count": getattr(fc, "participants_count", None),
+            "online_count": getattr(fc, "online_count", None),
+            "about": about,
+            "linked_chat_id": getattr(fc, "linked_chat_id", None),
+        }
+    )
     report["restrictions"] = {
         "can_view_participants": bool(getattr(fc, "can_view_participants", False)),
         "hidden_prehistory": bool(getattr(fc, "hidden_prehistory", False)),
@@ -382,7 +393,7 @@ async def gather_channel_intel(
 
 
 def display_channel_intel(report: dict):
-    """Rich terminal report for advanced channel intel."""
+    """Rich terminal report — ordered tables only (no free-form scan noise)."""
     from modules.report_guide import print_howto
 
     ch = report.get("channel") or {}
@@ -393,69 +404,83 @@ def display_channel_intel(report: dict):
         kind="intel",
     )
     print_howto("intel")
-    surface = (
-        "⚠ members hidden — use People-Hunt"
-        if restr.get("members_hidden")
-        else "member list may be available"
-    )
-    if i18n.get_lang() == "it":
+
+    if restr.get("members_hidden"):
         surface = (
-            "⚠ lista iscritti nascosta — usa People-Hunt"
-            if restr.get("members_hidden")
-            else "lista iscritti forse disponibile"
+            "lista iscritti nascosta — usa People-Hunt"
+            if i18n.get_lang() == "it"
+            else "members hidden — use People-Hunt"
         )
-    console.print(
-        Panel(
-            f"[bold cyan]Channel Intel: {ch.get('title') or report.get('queried_target')}[/bold cyan]\n"
-            f"id={ch.get('id')}  ·  username={ch.get('username') or 'None'}  ·  "
-            f"broadcast={ch.get('broadcast')}  ·  megagroup={ch.get('megagroup')}\n"
-            f"subscribers≈{ch.get('participants_count')}  ·  "
-            f"can_view_participants={restr.get('can_view_participants')}  ·  "
-            f"members_hidden={restr.get('members_hidden')}\n"
-            f"[yellow]{surface}[/yellow]",
-            border_style="magenta",
+    else:
+        surface = (
+            "lista iscritti forse disponibile"
+            if i18n.get_lang() == "it"
+            else "member list may be available"
         )
+
+    ui.report_kv(
+        i18n.t("tbl_summary"),
+        [
+            ("Title", ch.get("title") or report.get("queried_target")),
+            ("ID", ch.get("id")),
+            ("Username", f"@{ch['username']}" if ch.get("username") else "-"),
+            ("Broadcast", ch.get("broadcast")),
+            ("Megagroup", ch.get("megagroup")),
+            ("Subscribers≈", ch.get("participants_count")),
+            (i18n.t("th_geo_full"), _geo_kv(ch)),
+            ("can_view_participants", restr.get("can_view_participants")),
+            ("members_hidden", restr.get("members_hidden")),
+            ("Surface", surface),
+            ("About", (ch.get("about") or "-")[:500]),
+        ],
     )
+    ui.report_notes(report.get("notes"))
 
-    if ch.get("about"):
-        console.print(Panel(ch["about"], title="About / bio", border_style="blue"))
-
-    # Notes
-    for note in report.get("notes") or []:
-        console.print(f"[yellow]• {note}[/yellow]")
-
-    # Linked discussion
     linked = report.get("linked_discussion")
     if linked:
-        lt = Table(title=i18n.t("tbl_linked"), box=box.ROUNDED)
+        lt = ui.report_table(i18n.t("tbl_linked"))
         lt.add_column(i18n.t("th_field"), style="cyan")
         lt.add_column(i18n.t("th_value"))
         for k in ("id", "title", "username", "megagroup", "broadcast", "members_error"):
             if linked.get(k) is not None:
                 lt.add_row(k, str(linked.get(k)))
         lt.add_row("members_recovered", str(len(linked.get("members") or [])))
-        console.print(lt)
+        ui.report_print(lt)
         members = linked.get("members") or []
         if members:
-            mt = Table(title=i18n.t("tbl_linked_members"), box=box.ROUNDED)
+            mt = ui.report_table(i18n.t("tbl_linked_members"))
+            mt.add_column("#", style="dim", justify="right", width=4)
             mt.add_column(i18n.t("th_role"), style="magenta")
             mt.add_column(i18n.t("th_id"), style="cyan")
             mt.add_column(i18n.t("th_username"), style="green")
             mt.add_column(i18n.t("th_name"))
-            for m in members[:30]:
-                name = f"{m.get('first_name','')} {m.get('last_name','')}".strip() or "-"
+            ranked = sorted(
+                members,
+                key=lambda m: (
+                    0 if m.get("role") in ("creator", "admin") else 1,
+                    str(m.get("id") or ""),
+                ),
+            )
+            for i, m in enumerate(ranked[:30], 1):
+                name = f"{m.get('first_name', '')} {m.get('last_name', '')}".strip() or "-"
                 uname = f"@{m['username']}" if m.get("username") else "-"
-                mt.add_row(m.get("role") or "member", str(m.get("id")), uname, name)
-            console.print(mt)
+                mt.add_row(
+                    str(i),
+                    m.get("role") or "member",
+                    str(m.get("id")),
+                    uname,
+                    name,
+                )
+            ui.report_print(mt)
 
-    # Pivots
     pivots = report.get("resolved_pivots") or report.get("about_pivots") or []
     if pivots:
-        pt = Table(title=i18n.t("tbl_pivots"), box=box.ROUNDED)
+        pt = ui.report_table(i18n.t("tbl_pivots"))
+        pt.add_column("#", style="dim", justify="right", width=4)
         pt.add_column(i18n.t("th_kind"), style="magenta")
         pt.add_column(i18n.t("th_value"), style="green")
         pt.add_column(i18n.t("th_resolved"))
-        for p in pivots[:40]:
+        for i, p in enumerate(pivots[:40], 1):
             resolved = p.get("resolved")
             if resolved:
                 rtxt = (
@@ -464,52 +489,59 @@ def display_channel_intel(report: dict):
                 )
             else:
                 rtxt = p.get("resolved_error") or "-"
-            pt.add_row(str(p.get("kind")), str(p.get("value")), rtxt[:80])
-        console.print(pt)
+            pt.add_row(str(i), str(p.get("kind")), str(p.get("value"))[:48], rtxt[:80])
+        ui.report_print(pt)
 
-    # Message intel summary
     mi = report.get("message_intel") or {}
-    console.print(
-        f"[cyan]Messages scanned:[/cyan] {mi.get('messages_scanned', 0)}  ·  "
-        f"post_authors={mi.get('post_authors') or {}}  ·  "
-        f"senders={mi.get('senders') or {}}"
+    ui.report_kv(
+        "Message intel",
+        [
+            ("messages_scanned", mi.get("messages_scanned", 0)),
+            ("post_authors", mi.get("post_authors") or {}),
+            ("senders", mi.get("senders") or {}),
+        ],
     )
 
     samples = mi.get("sample_posts") or []
     if samples:
-        st = Table(title=i18n.t("tbl_posts_sample"), box=box.ROUNDED)
+        st = ui.report_table(i18n.t("tbl_posts_sample"))
+        st.add_column("#", style="dim", justify="right", width=4)
         st.add_column(i18n.t("th_id"), style="cyan", width=8)
         st.add_column(i18n.t("th_date"), width=20)
         st.add_column(i18n.t("th_views"), justify="right", width=6)
         st.add_column(i18n.t("th_text"))
-        for s in samples:
+        for i, s in enumerate(samples, 1):
             st.add_row(
+                str(i),
                 str(s.get("message_id")),
                 str(s.get("date") or "-")[:19],
                 str(s.get("views") or 0),
                 (s.get("text") or "-").replace("\n", " ")[:70],
             )
-        console.print(st)
+        ui.report_print(st)
 
     related = report.get("related_dialogs") or []
     if related:
-        rt = Table(title=i18n.t("tbl_related_dialogs"), box=box.ROUNDED)
+        rt = ui.report_table(i18n.t("tbl_related_dialogs"))
+        rt.add_column("#", style="dim", justify="right", width=4)
         rt.add_column(i18n.t("th_id"), style="cyan")
         rt.add_column(i18n.t("th_title"))
         rt.add_column(i18n.t("th_username"), style="green")
         rt.add_column(i18n.t("th_type"))
-        for r in related[:20]:
+        for i, r in enumerate(related[:20], 1):
             kind = (
                 "megagroup"
                 if r.get("megagroup")
                 else ("channel" if r.get("broadcast") else "chat/other")
             )
             rt.add_row(
+                str(i),
                 str(r.get("id")),
-                str(r.get("title") or "-"),
+                str(r.get("title") or "-")[:40],
                 f"@{r['username']}" if r.get("username") else "-",
                 kind,
             )
-            console.print(rt)
-    console.print(f"[dim]{i18n.t('open_graph_hint')}[/dim]")
+        ui.report_print(rt)
+
+    ui.report_notes([i18n.t("open_graph_hint")])
     ui.report_end()

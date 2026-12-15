@@ -16,6 +16,49 @@ import utils
 from cli.slug import safe_target_slug
 from client import get_client, start_client
 
+# Menu sets True so Telethon stays connected across investigations.
+_CLIENT_KEEPALIVE = False
+# Sticky event loop — Telethon forbids reconnecting the same client on a new loop
+# (asyncio.run() creates a fresh loop each call → "event loop must not change").
+_MENU_LOOP: asyncio.AbstractEventLoop | None = None
+
+
+def set_client_keepalive(enabled: bool) -> None:
+    global _CLIENT_KEEPALIVE
+    _CLIENT_KEEPALIVE = bool(enabled)
+
+
+def ensure_menu_loop() -> asyncio.AbstractEventLoop:
+    """One event loop for the whole interactive menu session."""
+    global _MENU_LOOP
+    if _MENU_LOOP is None or _MENU_LOOP.is_closed():
+        _MENU_LOOP = asyncio.new_event_loop()
+    asyncio.set_event_loop(_MENU_LOOP)
+    return _MENU_LOOP
+
+
+def run_async(coro):
+    """Run a coroutine — sticky loop when menu keepalive is on, else asyncio.run."""
+    if _CLIENT_KEEPALIVE:
+        loop = ensure_menu_loop()
+        return loop.run_until_complete(coro)
+    return asyncio.run(coro)
+
+
+def close_menu_loop() -> None:
+    global _MENU_LOOP
+    if _MENU_LOOP is not None and not _MENU_LOOP.is_closed():
+        try:
+            _MENU_LOOP.close()
+        except Exception:
+            pass
+    _MENU_LOOP = None
+    try:
+        asyncio.set_event_loop(asyncio.new_event_loop())
+    except Exception:
+        pass
+
+
 async def _run_track_purge():
     from modules.channel_track import purge_polluted_fingerprints
 
@@ -403,24 +446,38 @@ async def _run_profile(target, join_invite, output, force_save, no_save, db):
         await utils.save_profile_db(data)
 
 
-async def _with_client(coro_factory):
-    """Start Telethon on isolated run-session; disconnect + reclaim disk/RAM."""
-    from client import reclaim_session_storage
+async def _with_client(coro_factory, *, ephemeral: bool | None = None):
+    """Run ``coro_factory(client)`` on Telethon.
 
-    client = get_client()
-    try:
-        await start_client(client)
-        return await coro_factory(client)
-    finally:
+    Menu keepalive (``set_client_keepalive(True)``): reuse one shared client.
+    CLI default: connect → run → disconnect + reclaim (ephemeral).
+    """
+    from client import (
+        ensure_shared_client,
+        get_client,
+        reclaim_session_storage,
+        start_client,
+    )
+
+    use_ephemeral = (not _CLIENT_KEEPALIVE) if ephemeral is None else ephemeral
+
+    if use_ephemeral:
+        client = get_client()
         try:
-            await client.disconnect()
-        except Exception:
-            pass
-        # Sync auth → canonical, delete run clone + journals, VACUUM, gc
-        try:
-            reclaim_session_storage(compact=True, verbose=True)
-        except Exception:
-            pass
+            await start_client(client)
+            return await coro_factory(client)
+        finally:
+            try:
+                await client.disconnect()
+            except Exception:
+                pass
+            try:
+                reclaim_session_storage(compact=True, verbose=True)
+            except Exception:
+                pass
+
+    client = await ensure_shared_client()
+    return await coro_factory(client)
 
 
 async def _run_track_list(label=None):
@@ -483,7 +540,7 @@ async def _run_people_hunt(
     ui.tip(ui.PLACEHOLDERS()["people"])
     ui.tip(f"Target → {target}")
     if advanced:
-        ui.warn(INVITE_PEEK_WARNING)
+        ui.tip(INVITE_PEEK_WARNING)
 
     await utils.init_db()
 
@@ -569,25 +626,31 @@ async def _run_members(
             max_members=max_members,
             join_invite=join_invite,
         )
+        ui.scan_end()
+        return data
 
-        if data:
-            display_members(target, data, preview=preview)
-            ui.maybe_save_json(
-                data,
-                f"output/members_{slug}.json",
-                output=output,
-                force_save=force_save,
-                no_save=no_save,
-            )
-            if db:
-                await utils.save_members_db(data)
+    data = await _with_client(work)
 
-            if skip_intel:
-                ui.tip("Channel-intel disabilitato (--no-intel).")
-                return
+    if data:
+        display_members(target, data, preview=preview)
+        ui.maybe_save_json(
+            data,
+            f"output/members_{slug}.json",
+            output=output,
+            force_save=force_save,
+            no_save=no_save,
+        )
+        if db:
+            await utils.save_members_db(data)
 
-            # Always offer advanced intel after a regular members run
-            ui.step(3, 3, "Opzione channel-intel")
+        if skip_intel:
+            ui.tip("Channel-intel disabilitato (--no-intel).")
+            return
+
+        # Offer intel in a fresh client session (previous run already reclaimed)
+        ui.step(3, 3, "Opzione channel-intel")
+
+        async def work_intel(client):
             await ui.offer_channel_intel(
                 client,
                 target,
@@ -600,18 +663,22 @@ async def _run_members(
                 default_yes=bool(force_intel),
                 slug=slug,
             )
-            return
 
-        # Empty / hidden member list
-        ui.warn(
-            "Member list vuota o nascosta (tipico dei canali broadcast). "
-            "La lista iscritti non è esposta via API senza privilegi admin."
-        )
-        if skip_intel:
-            ui.tip("Fallback intel disabilitato (--no-intel).")
-            return
+        await _with_client(work_intel)
+        return
 
-        ui.step(2, 3, "Channel-intel consigliato")
+    # Empty / hidden member list
+    ui.warn(
+        "Member list vuota o nascosta (tipico dei canali broadcast). "
+        "La lista iscritti non è esposta via API senza privilegi admin."
+    )
+    if skip_intel:
+        ui.tip("Fallback intel disabilitato (--no-intel).")
+        return
+
+    ui.step(2, 3, "Channel-intel consigliato")
+
+    async def work_intel_fallback(client):
         await ui.offer_channel_intel(
             client,
             target,
@@ -639,7 +706,7 @@ async def _run_members(
             slug=slug,
         )
 
-    await _with_client(work)
+    await _with_client(work_intel_fallback)
 
 
 async def _run_messages(

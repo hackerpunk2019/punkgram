@@ -247,8 +247,8 @@ async def _search_member_usernames(
         except ChatAdminRequiredError:
             break
         except FloodWaitError as e:
-            console.print(
-                f"[yellow] FloodWait {e.seconds}s su ParticipantsSearch — stop[/yellow]"
+            ui.scan_log(
+                f"FloodWait {e.seconds}s su ParticipantsSearch — stop"
             )
             break
         except Exception:
@@ -455,8 +455,8 @@ async def _global_username_hunt(
                     }
                 )
         except FloodWaitError as e:
-            console.print(
-                f"[yellow] FloodWait {getattr(e, 'seconds', '?')}s su search_global — skip[/yellow]"
+            ui.scan_log(
+                f"FloodWait {getattr(e, 'seconds', '?')}s su search_global — skip"
             )
             break
         except Exception:
@@ -788,9 +788,8 @@ async def hunt_watchlist(
                 f"related resolve FloodWait {getattr(e, 'seconds', '?')}s — "
                 f"skip remaining related @refs"
             )
-            console.print(
-                f"[yellow] FloodWait on related resolve — "
-                f"skip remaining related refs (use dialogs/ids)[/yellow]"
+            ui.scan_log(
+                "FloodWait on related resolve — skip remaining related refs"
             )
         except Exception:
             pass
@@ -1014,8 +1013,8 @@ async def hunt_watchlist(
         except FloodWaitError as e:
             wait = int(getattr(e, "seconds", 0) or 0)
             scan_row["errors"].append(f"FloodWait {wait}s — aborted")
-            console.print(
-                f"[yellow] FloodWait {wait}s su channel scan — skip (no sleep)[/yellow]"
+            ui.scan_log(
+                f"FloodWait {wait}s su channel scan — skip (no sleep)"
             )
         except Exception as e:
             scan_row["errors"].append(f"{type(e).__name__}: {e}")
@@ -1064,51 +1063,55 @@ def display_watch_hunt(report: dict) -> None:
         kind="watch",
     )
     print_howto("watch")
-    console.print(
-        Panel(
-            f"[bold cyan]Cross-channel hunt[/bold cyan]\n"
-            f"candidates={len(report.get('candidates') or [])}  ·  "
-            f"scanned={len(report.get('scanned') or [])}  ·  "
-            f"hits={report.get('hit_count', 0)}  ·  "
-            f"misses={len(report.get('misses') or [])}\n"
-            + "\n".join(f"• {n}" for n in (report.get("notes") or [])[:8]),
-            border_style="magenta",
-        )
+    ui.report_kv(
+        i18n.t("tbl_summary"),
+        [
+            ("candidates", len(report.get("candidates") or [])),
+            ("scanned", len(report.get("scanned") or [])),
+            ("hits", report.get("hit_count", 0)),
+            ("misses", len(report.get("misses") or [])),
+        ],
     )
-
+    ui.report_notes(report.get("notes"))
 
     if report.get("auto_watched"):
-        console.print(
-            f"[green]{i18n.t('watch_auto_label')}[/green] "
-            + ", ".join(
-                f"@{a.get('username') or a.get('user_id')}"
-                for a in report["auto_watched"]
-            )
+        ui.report_notes(
+            [
+                i18n.t("watch_auto_label")
+                + " "
+                + ", ".join(
+                    f"@{a.get('username') or a.get('user_id')}"
+                    for a in report["auto_watched"]
+                )
+            ]
         )
 
-    # Coverage: who was hunted
-    wt = Table(title=i18n.t("tbl_watched_coverage"), box=box.ROUNDED)
+    wt = ui.report_table(i18n.t("tbl_watched_coverage"))
+    wt.add_column("#", style="dim", justify="right", width=4)
     wt.add_column(i18n.t("th_user"), style="cyan")
     wt.add_column(i18n.t("th_status"))
     hit_uids = {h.get("user_id") for h in (report.get("hits") or []) if h.get("user_id")}
-    for w in report.get("watched") or []:
+    for i, w in enumerate(report.get("watched") or [], 1):
         uid = w.get("user_id")
         label = f"@{w['username']}" if w.get("username") else str(uid)
-        if uid in hit_uids:
-            wt.add_row(f"{label} ({uid})", f"[green]{i18n.t('status_hit')}[/green]")
-        else:
-            wt.add_row(f"{label} ({uid})", f"[yellow]{i18n.t('status_no_hit')}[/yellow]")
+        status = (
+            f"[green]{i18n.t('status_hit')}[/green]"
+            if uid in hit_uids
+            else f"[yellow]{i18n.t('status_no_hit')}[/yellow]"
+        )
+        wt.add_row(str(i), f"{label} ({uid})", status)
     if report.get("watched"):
-        console.print(wt)
+        ui.report_print(wt)
 
     hits = report.get("hits") or []
     if hits:
-        t = Table(title=i18n.t("tbl_sightings"), box=box.ROUNDED)
+        t = ui.report_table(i18n.t("tbl_sightings"))
+        t.add_column("#", style="dim", justify="right", width=4)
         t.add_column(i18n.t("th_user"), style="cyan")
         t.add_column(i18n.t("th_channel"), style="green")
         t.add_column(i18n.t("th_method"), style="magenta")
         t.add_column(i18n.t("th_role_note"), style="dim")
-        for h in hits[:60]:
+        for i, h in enumerate(hits[:60], 1):
             user = (
                 f"@{h['username']}"
                 if h.get("username")
@@ -1117,31 +1120,38 @@ def display_watch_hunt(report: dict) -> None:
             if h.get("user_id") and h.get("username"):
                 user = f"@{h['username']} ({h['user_id']})"
             t.add_row(
+                str(i),
                 user[:36],
                 str(h.get("channel_ref") or h.get("ref") or "-")[:28],
                 str(h.get("method") or "-"),
-                str(h.get("role") or h.get("snippet") or ("soft" if h.get("soft") else "-"))[:32],
+                str(
+                    h.get("role")
+                    or h.get("snippet")
+                    or ("soft" if h.get("soft") else "-")
+                )[:32],
             )
-        console.print(t)
+        ui.report_print(t)
     else:
-        console.print(f"[yellow]{i18n.t('watch_no_hits')}[/yellow]")
+        ui.report_notes([i18n.t("watch_no_hits")])
 
     scanned = report.get("scanned") or []
     if scanned:
-        st = Table(title=i18n.t("tbl_soft_scanned"), box=box.ROUNDED)
+        st = ui.report_table(i18n.t("tbl_soft_scanned"))
+        st.add_column("#", style="dim", justify="right", width=4)
         st.add_column(i18n.t("th_ref"), style="green")
         st.add_column(i18n.t("th_soft"), justify="right")
         st.add_column(i18n.t("th_view"), style="dim")
         st.add_column(i18n.t("th_msghits"), justify="right")
         st.add_column(i18n.t("th_err"), style="yellow")
-        for s in scanned[:40]:
+        for i, s in enumerate(scanned[:40], 1):
             st.add_row(
+                str(i),
                 str(s.get("ref") or s.get("id") or "-")[:28],
                 str(s.get("soft_score") or "-"),
                 str(s.get("can_view_participants")),
                 str(s.get("message_hits") or 0),
                 ("; ".join(s.get("errors") or [])[:36] or "-"),
             )
-            console.print(st)
-    console.print(f"[dim]{i18n.t('open_graph_hint')}[/dim]")
+        ui.report_print(st)
+    ui.report_notes([i18n.t("open_graph_hint")])
     ui.report_end()

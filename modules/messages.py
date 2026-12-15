@@ -4,7 +4,6 @@ from datetime import datetime
 
 from rich.console import Console
 from rich.panel import Panel
-from rich.progress import Progress, SpinnerColumn, BarColumn, TextColumn
 from rich.table import Table
 from rich import box
 from telethon import TelegramClient
@@ -48,9 +47,11 @@ def serializable_messages(messages: list[dict]) -> list[dict]:
 
 
 def display_messages(target: str, messages: list[dict], preview: int = 30):
-    """Show a Rich report for scraped messages."""
+    """Messages report — ordered summary + table (newest-first as scraped)."""
+    ui.report_begin(i18n.t("rpt_messages"), subtitle=str(target), kind="messages")
     if not messages:
-        console.print("[yellow] Nessun messaggio da mostrare.[/yellow]")
+        ui.report_notes(["Nessun messaggio da mostrare."])
+        ui.report_end()
         return
 
     with_media = sum(1 for m in messages if m.get("has_media"))
@@ -58,24 +59,20 @@ def display_messages(target: str, messages: list[dict], preview: int = 30):
     pinned = sum(1 for m in messages if m.get("pinned"))
     total_views = sum(int(m.get("views") or 0) for m in messages)
 
-    ui.report_begin(i18n.t("rpt_messages"), subtitle=str(target), kind="messages")
-    console.print(
-        Panel(
-            f"[bold cyan]Messages Report: {target}[/bold cyan]\n"
-            f"Total: [bold]{len(messages)}[/bold]  ·  "
-            f"Media: {with_media}  ·  "
-            f"Forwarded: {forwarded}  ·  "
-            f"Pinned: {pinned}  ·  "
-            f"Views sum: {total_views}",
-            border_style="blue",
-        )
+    ui.report_kv(
+        i18n.t("tbl_summary"),
+        [
+            ("Target", target),
+            ("Total", len(messages)),
+            ("Media", with_media),
+            ("Forwarded", forwarded),
+            ("Pinned", pinned),
+            ("Views sum", total_views),
+        ],
     )
 
-
-    table = Table(
-        title=f" {i18n.t('tbl_messages')} ({min(preview, len(messages))}/{len(messages)})",
-        box=box.ROUNDED,
-        show_lines=False,
+    table = ui.report_table(
+        f"{i18n.t('tbl_messages')} ({min(preview, len(messages))}/{len(messages)})"
     )
     table.add_column("#", style="dim", width=4, justify="right")
     table.add_column(i18n.t("th_id"), style="cyan", width=8)
@@ -111,11 +108,13 @@ def display_messages(target: str, messages: list[dict], preview: int = 30):
             text or "-",
         )
 
-    console.print(table)
+    ui.report_print(table)
     if len(messages) > preview:
-        console.print(
-            f"[dim]… altri {len(messages) - preview} messaggi non mostrati "
-            f"(aumenta --preview o salva JSON per la lista completa).[/dim]"
+        ui.report_notes(
+            [
+                f"… altri {len(messages) - preview} messaggi non mostrati "
+                "(aumenta --preview o salva JSON)."
+            ]
         )
     ui.report_end()
 
@@ -133,7 +132,7 @@ async def scrape_messages(
     try:
         entity = await resolve_entity(client, target, join_invite=join_invite)
     except Exception as e:
-        console.print(f"[red] Failed to access {target}: {e}[/red]")
+        ui.err(f"Failed to access {target}: {e}")
         return []
 
     messages: list[dict] = []
@@ -141,57 +140,50 @@ async def scrape_messages(
     scraped_at = datetime.utcnow().isoformat() + "Z"
     kw = keyword.lower() if keyword else None
 
-    with Progress(
-        SpinnerColumn(),
-        TextColumn("[progress.description]{task.description}"),
-        BarColumn(),
-        TextColumn("{task.completed}/{task.total}"),
-        console=console,
-    ) as progress:
-        task = progress.add_task(f" Scraping {target}...", total=limit)
+    ui.progress(f"Scraping messages… 0/{limit}")
+    try:
+        async for msg in client.iter_messages(entity, limit=None):
+            if count >= limit:
+                break
+            if since and msg.date and msg.date.replace(tzinfo=None) < since:
+                break
+            if until and msg.date and msg.date.replace(tzinfo=None) > until:
+                continue
 
-        try:
-            async for msg in client.iter_messages(entity, limit=None):
-                if count >= limit:
-                    break
-                if since and msg.date and msg.date.replace(tzinfo=None) < since:
-                    break
-                if until and msg.date and msg.date.replace(tzinfo=None) > until:
-                    continue
+            text = msg.message or ""
+            if kw and kw not in text.lower():
+                continue
 
-                text = msg.message or ""
-                if kw and kw not in text.lower():
-                    continue
-
-                messages.append(
-                    {
-                        "message_id": msg.id,
-                        "source_target": target,
-                        "date": msg.date.isoformat() if msg.date else None,
-                        "sender_id": msg.sender_id,
-                        "sender_username": (
-                            getattr(msg.sender, "username", None) if msg.sender else None
-                        ),
-                        "text": text[:500] + ("..." if len(text) > 500 else ""),
-                        "views": getattr(msg, "views", 0) or 0,
-                        "forwards": getattr(msg, "forwards", 0) or 0,
-                        "is_forwarded": msg.forward is not None,
-                        "forward_info": _parse_forward(msg.forward),
-                        "media": _parse_media(msg.media),
-                        "has_media": msg.media is not None,
-                        "pinned": bool(getattr(msg, "pinned", False)),
-                        "scraped_at": scraped_at,
-                        "_raw_msg": msg,  # in-memory only for media downloads
-                    }
-                )
-                count += 1
-                progress.update(task, completed=count)
-                await asyncio.sleep(0.08)
-        except FloodWaitError as e:
-            console.print(
-                f"[yellow] FloodWait {e.seconds}s su messages — stop "
-                f"(raccolti {len(messages)}; no sleep-loop).[/yellow]"
+            messages.append(
+                {
+                    "message_id": msg.id,
+                    "source_target": target,
+                    "date": msg.date.isoformat() if msg.date else None,
+                    "sender_id": msg.sender_id,
+                    "sender_username": (
+                        getattr(msg.sender, "username", None) if msg.sender else None
+                    ),
+                    "text": text[:500] + ("..." if len(text) > 500 else ""),
+                    "views": getattr(msg, "views", 0) or 0,
+                    "forwards": getattr(msg, "forwards", 0) or 0,
+                    "is_forwarded": msg.forward is not None,
+                    "forward_info": _parse_forward(msg.forward),
+                    "media": _parse_media(msg.media),
+                    "has_media": msg.media is not None,
+                    "pinned": bool(getattr(msg, "pinned", False)),
+                    "scraped_at": scraped_at,
+                    "_raw_msg": msg,  # in-memory only for media downloads
+                }
             )
+            count += 1
+            if count == 1 or count % 10 == 0 or count >= limit:
+                ui.progress(f"Scraping messages… {count}/{limit}")
+            await asyncio.sleep(0.08)
+    except FloodWaitError as e:
+        ui.scan_log(
+            f"FloodWait {e.seconds}s su messages — stop "
+            f"(raccolti {len(messages)}; no sleep-loop)"
+        )
 
     ui.progress(f"Collected {len(messages)} messages from {target}")
     return messages

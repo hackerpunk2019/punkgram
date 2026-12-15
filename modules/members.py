@@ -5,7 +5,6 @@ from collections import Counter
 
 from rich.console import Console
 from rich.panel import Panel
-from rich.progress import Progress, SpinnerColumn, BarColumn, TextColumn
 from rich.table import Table
 from rich import box
 from telethon import TelegramClient
@@ -87,39 +86,34 @@ def _row_from_user(user, target: str, participant, scraped_at: str) -> dict:
 
 
 def display_members(target: str, members: list[dict], preview: int = 50):
-    """Show a Rich report — admins/creator first, then members."""
+    """Show a Rich report — ordered tables (staff first, then members)."""
+    ui.report_begin(i18n.t("rpt_members"), subtitle=str(target), kind="members")
     if not members:
-        console.print("[yellow] Nessun membro da mostrare.[/yellow]")
+        ui.report_notes(["Nessun membro da mostrare."])
+        ui.report_end()
         return
 
     roles = Counter(m.get("role") or "member" for m in members)
     bots = sum(1 for m in members if m.get("is_bot"))
     with_user = sum(1 for m in members if m.get("username"))
     staff = [m for m in members if m.get("role") in ("creator", "admin")]
-    # creator first, then admins
     staff.sort(key=lambda m: (0 if m.get("role") == "creator" else 1, (m.get("username") or "")))
     regular = [m for m in members if m.get("role") not in ("creator", "admin")]
+    regular.sort(key=lambda m: ((m.get("username") or "").lower(), str(m.get("id") or "")))
 
-    ui.report_begin(i18n.t("rpt_members"), subtitle=str(target), kind="members")
-    console.print(
-        Panel(
-            f"[bold cyan]Members Report: {target}[/bold cyan]\n"
-            f"Total: [bold]{len(members)}[/bold]  ·  "
-            f"Creator: {roles.get('creator', 0)}  ·  "
-            f"Admins: {roles.get('admin', 0)}  ·  "
-            f"Bots: {bots}  ·  "
-            f"With username: {with_user}",
-            border_style="blue",
-        )
+    ui.report_kv(
+        i18n.t("tbl_summary"),
+        [
+            ("Target", target),
+            ("Total", len(members)),
+            ("Creator", roles.get("creator", 0)),
+            ("Admins", roles.get("admin", 0)),
+            ("Bots", bots),
+            ("With username", with_user),
+        ],
     )
 
-
-    # --- Staff table (always, even if empty with a note) ---
-    staff_table = Table(
-        title=f" {i18n.t('tbl_staff')}",
-        box=box.ROUNDED,
-        show_lines=False,
-    )
+    staff_table = ui.report_table(i18n.t("tbl_staff"))
     staff_table.add_column("#", style="dim", width=4, justify="right")
     staff_table.add_column(i18n.t("th_role"), style="magenta", width=10)
     staff_table.add_column(i18n.t("th_id"), style="cyan")
@@ -129,9 +123,11 @@ def display_members(target: str, members: list[dict], preview: int = 50):
     staff_table.add_column(i18n.t("th_bot"), justify="center")
 
     if not staff:
-        console.print(
-            "[yellow] Nessun admin/creator trovato "
-            "(lista nascosta, canale broadcast senza member list, o permessi insufficienti).[/yellow]"
+        ui.report_notes(
+            [
+                "Nessun admin/creator trovato "
+                "(lista nascosta, broadcast senza member list, o permessi insufficienti)."
+            ]
         )
     else:
         for i, m in enumerate(staff, 1):
@@ -146,22 +142,11 @@ def display_members(target: str, members: list[dict], preview: int = 50):
                 m.get("admin_title") or "-",
                 "yes" if m.get("is_bot") else "no",
             )
-        console.print(staff_table)
+        ui.report_print(staff_table)
 
-        creator = next((m for m in staff if m.get("role") == "creator"), None)
-        if creator:
-            cuname = f"@{creator['username']}" if creator.get("username") else creator.get("id")
-            console.print(
-                f"[bold green] Owner/creator:[/bold green] {cuname} "
-                f"(id={creator.get('id')})"
-            )
-
-    # --- Regular members preview ---
     show = regular[:preview]
-    table = Table(
-        title=f" {i18n.t('tbl_members')} ({min(preview, len(regular))}/{len(regular)})",
-        box=box.ROUNDED,
-        show_lines=False,
+    table = ui.report_table(
+        f"{i18n.t('tbl_members')} ({min(preview, len(regular))}/{len(regular)})"
     )
     table.add_column("#", style="dim", width=5, justify="right")
     table.add_column(i18n.t("th_id"), style="cyan")
@@ -181,12 +166,13 @@ def display_members(target: str, members: list[dict], preview: int = 50):
             m.get("role") or "member",
             "yes" if m.get("is_bot") else "no",
         )
-
-    console.print(table)
+    ui.report_print(table)
     if len(regular) > preview:
-        console.print(
-            f"[dim]… altri {len(regular) - preview} membri non mostrati "
-            f"(aumenta --preview o salva JSON per la lista completa).[/dim]"
+        ui.report_notes(
+            [
+                f"… altri {len(regular) - preview} membri non mostrati "
+                "(aumenta --preview o salva JSON)."
+            ]
         )
     ui.report_end()
 
@@ -218,15 +204,13 @@ async def _fetch_participants(
                 )
             )
         except ChatAdminRequiredError:
-            console.print(
-                f"[red] ChatAdminRequiredError su {label} — "
-                f"lista non accessibile (privato / hidden members).[/red]"
+            ui.scan_log(
+                f"ChatAdminRequired su {label} — lista non accessibile"
             )
             break
         except FloodWaitError as e:
-            console.print(
-                f"[yellow] FloodWait {e.seconds}s su {label} — "
-                f"stop (niente sleep-loop; raccolti {len(found)}).[/yellow]"
+            ui.scan_log(
+                f"FloodWait {e.seconds}s su {label} — stop (n={len(found)})"
             )
             break
 
@@ -261,7 +245,7 @@ async def scrape_members(
     try:
         entity = await resolve_entity(client, target, join_invite=join_invite)
     except Exception as e:
-        console.print(f"[red] Failed to access {target}: {e}[/red]")
+        ui.err(f"Failed to access {target}: {e}")
         return []
 
     scraped_at = datetime.utcnow().isoformat() + "Z"
@@ -269,10 +253,10 @@ async def scrape_members(
     # Short-circuit: Telegram monoforum ("Messages") — GetParticipants unsupported
     if isinstance(entity, Channel) and bool(getattr(entity, "monoforum", False)):
         parent = getattr(entity, "linked_monoforum_id", None)
-        console.print(
-            "[yellow] Monoforum / channel Messages — GetParticipants non supportato "
-            f"(CHANNEL_MONOFORUM_UNSUPPORTED). Usa il broadcast collegato"
-            f"{f' id={parent}' if parent else ''} / people-hunt.[/yellow]"
+        ui.scan_log(
+            "Monoforum — GetParticipants non supportato"
+            + (f" (parent id={parent})" if parent else "")
+            + "; usa people-hunt"
         )
         return []
 
@@ -284,10 +268,8 @@ async def scrape_members(
         except Exception:
             can_view = False
         if not can_view:
-            console.print(
-                "[yellow] Broadcast channel with hidden participants — "
-                "member/admin list not exposed via API. Skipping scrape "
-                "(use channel-intel / people-hunt / track instead).[/yellow]"
+            ui.scan_log(
+                "Broadcast nascosto — skip members (usa people-hunt / channel-intel)"
             )
             return []
 
@@ -306,69 +288,56 @@ async def scrape_members(
     admins = sum(1 for m in staff.values() if m["role"] == "admin")
     ui.progress(f"Staff found: {len(staff)} (creator={creators}, admin={admins})")
 
-    # 2) General member scrape
+    # 2) General member scrape (Status line only — no Progress bar flood)
     by_id: dict[int, dict] = dict(staff)
     remaining = max(0, max_members - len(by_id))
 
-    with Progress(
-        SpinnerColumn(),
-        TextColumn("{task.description}"),
-        BarColumn(),
-        TextColumn("{task.completed}/{task.total} collected"),
-        console=console,
-    ) as progress:
-        task = progress.add_task("Scraping members...", total=max_members)
-        progress.update(task, completed=len(by_id))
-
-        offset = 0
-        batch = 200
-        while len(by_id) < max_members:
-            try:
-                result = await client(
-                    GetParticipantsRequest(
-                        channel=entity,
-                        filter=ChannelParticipantsSearch(""),
-                        offset=offset,
-                        limit=batch,
-                        hash=0,
-                    )
+    offset = 0
+    batch = 200
+    while len(by_id) < max_members:
+        ui.progress(f"Scraping members… {len(by_id)}/{max_members}")
+        try:
+            result = await client(
+                GetParticipantsRequest(
+                    channel=entity,
+                    filter=ChannelParticipantsSearch(""),
+                    offset=offset,
+                    limit=batch,
+                    hash=0,
                 )
-            except ChatAdminRequiredError:
-                console.print(
-                    "[red] ChatAdminRequiredError — private group or restricted member list.[/red]"
-                )
-                break
-            except FloodWaitError as e:
-                console.print(
-                    f"[yellow] FloodWait {e.seconds}s su members — "
-                    f"stop scrape (raccolti {len(by_id)}; ripeti più tardi).[/yellow]"
-                )
-                break
+            )
+        except ChatAdminRequiredError:
+            ui.scan_log("ChatAdminRequired — member list restricted")
+            break
+        except FloodWaitError as e:
+            ui.scan_log(
+                f"FloodWait {e.seconds}s su members — stop (n={len(by_id)})"
+            )
+            break
 
-            if not result.users:
-                break
+        if not result.users:
+            break
 
-            participant_by_id = {p.user_id: p for p in result.participants}
-            for user in result.users:
-                if len(by_id) >= max_members:
-                    break
-                row = _row_from_user(
-                    user, target, participant_by_id.get(user.id), scraped_at
-                )
-                # Keep staff role if already known (search filter can demote type info)
-                if user.id in by_id and by_id[user.id]["role"] in ("creator", "admin"):
-                    continue
-                if user.id in by_id and row["role"] == "member":
-                    continue
-                by_id[user.id] = row
-                progress.update(task, completed=len(by_id))
+        participant_by_id = {p.user_id: p for p in result.participants}
+        for user in result.users:
+            if len(by_id) >= max_members:
+                break
+            row = _row_from_user(
+                user, target, participant_by_id.get(user.id), scraped_at
+            )
+            # Keep staff role if already known (search filter can demote type info)
+            if user.id in by_id and by_id[user.id]["role"] in ("creator", "admin"):
+                continue
+            if user.id in by_id and row["role"] == "member":
+                continue
+            by_id[user.id] = row
 
-            offset += len(result.users)
-            if len(result.users) < batch:
-                break
-            await asyncio.sleep(0.35)
-            if remaining and len(by_id) >= max_members:
-                break
+        offset += len(result.users)
+        if len(result.users) < batch:
+            break
+        await asyncio.sleep(0.35)
+        if remaining and len(by_id) >= max_members:
+            break
 
     # Stable order: creator → admins → members
     members = list(by_id.values())

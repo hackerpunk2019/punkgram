@@ -155,6 +155,8 @@ def export_dossier(dossier: dict, path: str | Path) -> Path:
         "",
         f"- scraped_at: `{dossier.get('scraped_at')}`",
         f"- canale: `{ch_title}`",
+        f"- iscritti≈: **{(ch.get('participants_count') if isinstance(ch, dict) else None) or '?'}**",
+        f"- nazionalità≈: **{(ch.get('geo_label') if isinstance(ch, dict) else None) or (ch.get('geo') if isinstance(ch, dict) else None) or '?'}**",
         f"- staff (admin/owner): **{len(dossier.get('staff') or [])}**",
         f"- umani aggregati: **{len(dossier.get('humans') or [])}** "
         f"(alta confidenza: **{len(dossier.get('humans_high') or [])}**)",
@@ -227,6 +229,7 @@ async def run_osint_chain(
     }
 
     targets: list[str] = []
+    picked_by_ref: dict[str, dict] = {}
     if target:
         targets = [target]
     else:
@@ -249,6 +252,9 @@ async def run_osint_chain(
                     "username": c.get("username"),
                     "title": c.get("title"),
                     "megagroup": c.get("megagroup"),
+                    "participants_count": c.get("participants_count"),
+                    "geo": c.get("geo"),
+                    "geo_label": c.get("geo_label"),
                     "osint_score": c.get("osint_score"),
                 }
                 for c in (disc.get("channels") or [])[:10]
@@ -257,8 +263,14 @@ async def run_osint_chain(
         (out / "discovery.json").write_text(
             json.dumps(disc, indent=2, ensure_ascii=False, default=str)
         )
+        # On-screen channel table (same as Advanced → Cybercrime)
+        ui.scan_end()
+        from modules.cybercrime import display_cybercrime
+
+        display_cybercrime(disc)
         picked = _pick_targets(disc.get("channels") or [], limit=pick)
         targets = [_target_ref(c) for c in picked]
+        picked_by_ref = {_target_ref(c): c for c in picked}
         if not targets:
             report["notes"] = ["Nessun target dalla discovery."]
             return report
@@ -266,9 +278,23 @@ async def run_osint_chain(
 
     for t in targets:
         ui.progress(f"CHAIN target {t}")
+        seed_ch = picked_by_ref.get(t) or {}
         entry: dict = {
             "target": t,
             "scraped_at": scraped_at,
+            "channel": {
+                "id": seed_ch.get("id"),
+                "username": seed_ch.get("username"),
+                "title": seed_ch.get("title"),
+                "participants_count": seed_ch.get("participants_count"),
+                "megagroup": seed_ch.get("megagroup"),
+                "broadcast": seed_ch.get("broadcast"),
+                "geo": seed_ch.get("geo"),
+                "geo_label": seed_ch.get("geo_label"),
+                "about": seed_ch.get("about"),
+            }
+            if seed_ch
+            else {},
             "members": [],
             "people": [],
             "intel": {},
@@ -313,6 +339,15 @@ async def run_osint_chain(
                 "linked": intel.get("linked_discussion"),
                 "notes": intel.get("notes"),
             }
+            # Prefer intel full count when present
+            ich = intel.get("channel") or {}
+            if isinstance(ich, dict) and ich.get("participants_count") is not None:
+                entry.setdefault("channel", {})["participants_count"] = ich[
+                    "participants_count"
+                ]
+                for k in ("id", "username", "title", "megagroup", "broadcast"):
+                    if ich.get(k) is not None:
+                        entry["channel"][k] = ich.get(k)
         except Exception as e:
             entry["notes"].append(f"intel: {type(e).__name__}: {e}")
 
@@ -464,21 +499,72 @@ async def run_osint_chain(
         print_howto("chain")
         gpath = maybe_export_graph(report, chain_json)
         if gpath:
-            ui.ok(f"Grafo interattivo → {gpath}")
+            ui.announce_graph(gpath)
     except Exception as e:
         ui.tip(f"graph export skipped: {type(e).__name__}: {e}")
 
     ui.report_begin(i18n.t("rpt_chain"), kind="chain")
-    print(f"targets={len(report['entries'])} pack={pack}")
-    for d in report["dossiers"]:
-        print(
-            f"  {d.get('target')}: staff={len(d.get('staff') or [])} "
-            f"humans={len(d.get('humans') or [])} "
-            f"high={len(d.get('humans_high') or [])} "
-            f"phones={len(d.get('phones') or [])} gps={len(d.get('gps') or [])}"
+    ui.report_kv(
+        i18n.t("tbl_summary"),
+        [
+            ("pack", pack),
+            ("targets", len(report.get("entries") or [])),
+            ("dossiers", len(report.get("dossiers") or [])),
+            ("out", str(out)),
+        ],
+    )
+    dt = ui.report_table(i18n.t("tbl_chain_dossiers"))
+    dt.add_column("#", style="dim", width=3, justify="right", no_wrap=True)
+    dt.add_column(i18n.t("th_geo"), style="bold bright_green", width=4, justify="center", no_wrap=True)
+    dt.add_column(i18n.t("th_target"), style="cyan", no_wrap=True, max_width=22)
+    dt.add_column(i18n.t("th_members"), justify="right", style="bright_green", width=8, no_wrap=True)
+    dt.add_column("staff", justify="right", width=5, no_wrap=True)
+    dt.add_column("humans", justify="right", width=6, no_wrap=True)
+    dt.add_column("HIGH", justify="right", style="bright_green", width=4, no_wrap=True)
+    dt.add_column("phones", justify="right", width=6, no_wrap=True)
+    dt.add_column("gps", justify="right", width=3, no_wrap=True)
+    for i, d in enumerate(report.get("dossiers") or [], 1):
+        ch = d.get("channel") if isinstance(d.get("channel"), dict) else {}
+        n_mem = ch.get("participants_count") if ch else None
+        geo_code = ch.get("geo") if ch else None
+        # fallback: discovery top / entry channel
+        if n_mem is None or not geo_code or geo_code == "UNK":
+            for top in (report.get("discovery") or {}).get("top") or []:
+                tu = f"@{top.get('username')}" if top.get("username") else None
+                if tu and tu == d.get("target"):
+                    if n_mem is None:
+                        n_mem = top.get("participants_count")
+                    if not geo_code or geo_code == "UNK":
+                        geo_code = top.get("geo")
+                    break
+        if ch and (not geo_code or geo_code == "UNK"):
+            try:
+                from modules.channel_geo import apply_geo_to_channel
+
+                apply_geo_to_channel(ch)
+                geo_code = ch.get("geo")
+            except Exception:
+                pass
+        geo_cell = (
+            f"[bold bright_green]{geo_code}[/bold bright_green]"
+            if geo_code and geo_code != "UNK"
+            else "[dim]?[/dim]"
         )
+        dt.add_row(
+            str(i),
+            geo_cell,
+            str(d.get("target") or "?"),
+            str(n_mem) if n_mem is not None else "?",
+            str(len(d.get("staff") or [])),
+            str(len(d.get("humans") or [])),
+            str(len(d.get("humans_high") or [])),
+            str(len(d.get("phones") or [])),
+            str(len(d.get("gps") or [])),
+        )
+    if dt.row_count:
+        ui.report_print(dt)
     ui.report_end()
-    ui.ok(f"Chain saved → {out}/")
+    ui.ok(f"Chain saved → {ui.path_link(out)}")
 
     # Case manifest when writing under output/cases/
     try:

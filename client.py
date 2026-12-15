@@ -27,6 +27,7 @@ from telethon.tl.types import ChatInviteAlready, ChatInvite, ChatInvitePeek
 from rich.console import Console
 
 import config
+import ui
 
 console = Console()
 
@@ -499,8 +500,16 @@ def get_run_session_info() -> dict:
     }
 
 
+# Shared live client for interactive menu (one connect per process lifetime)
+_shared_client: TelegramClient | None = None
+_shared_started: bool = False
+
+
 def get_client() -> TelegramClient:
     """Return Telethon client bound to an isolated per-process session clone."""
+    global _shared_client
+    if _shared_client is not None and _shared_started:
+        return _shared_client
     config.require_config()
     stem = prepare_run_session()
     acquire_session_lock()
@@ -516,8 +525,24 @@ def get_client() -> TelegramClient:
     )
 
 
-async def start_client(client: TelegramClient) -> TelegramClient:
-    """Connect; on first-ever login the clone is synced back as canonical auth."""
+async def start_client(
+    client: TelegramClient,
+    *,
+    promote_shared: bool = False,
+) -> TelegramClient:
+    """Connect; on first-ever login the clone is synced back as canonical auth.
+
+    Set ``promote_shared=True`` only for menu keepalive (via ensure_shared_client).
+    """
+    global _shared_client, _shared_started
+    # Already up (menu re-entry)
+    if (
+        client is _shared_client
+        and _shared_started
+        and client.is_connected()
+    ):
+        return client
+
     last_err: Exception | None = None
     for attempt in range(1, 6):
         try:
@@ -537,6 +562,9 @@ async def start_client(client: TelegramClient) -> TelegramClient:
                 f"[dim]Client connected[/dim] "
                 f"[dim](run={info.get('run_id')})[/dim]"
             )
+            if promote_shared:
+                _shared_client = client
+                _shared_started = True
             return client
         except sqlite3.OperationalError as e:
             last_err = e
@@ -561,6 +589,58 @@ async def start_client(client: TelegramClient) -> TelegramClient:
         f"Could not open isolated session «{_run_session_stem}» "
         f"(database locked)."
     ) from last_err
+
+
+def _shared_client_loop_ok(client: TelegramClient) -> bool:
+    """Telethon client must stay on the same asyncio loop that connected it."""
+    try:
+        client_loop = getattr(client, "loop", None)
+        if client_loop is None or client_loop.is_closed():
+            return False
+        try:
+            current = asyncio.get_running_loop()
+        except RuntimeError:
+            current = asyncio.get_event_loop()
+        return client_loop is current
+    except Exception:
+        return False
+
+
+async def ensure_shared_client() -> TelegramClient:
+    """Return the process-wide connected client (connect once, reuse)."""
+    global _shared_client, _shared_started
+    if (
+        _shared_client is not None
+        and _shared_started
+        and _shared_client.is_connected()
+        and _shared_client_loop_ok(_shared_client)
+    ):
+        return _shared_client
+    # Drop stale / wrong-loop handle before cloning a fresh run session
+    if _shared_client is not None:
+        try:
+            await _shared_client.disconnect()
+        except Exception:
+            pass
+        _shared_client = None
+        _shared_started = False
+    client = get_client()
+    return await start_client(client, promote_shared=True)
+
+
+async def shutdown_shared_client(*, reclaim: bool = True, verbose: bool = True) -> None:
+    """Disconnect shared client and optionally reclaim session disk."""
+    global _shared_client, _shared_started
+    client = _shared_client
+    _shared_client = None
+    _shared_started = False
+    if client is not None:
+        try:
+            await client.disconnect()
+        except Exception:
+            pass
+    if reclaim:
+        reclaim_session_storage(compact=True, verbose=verbose)
 
 
 # Lookalike / stylized letters → ASCII (Cherokee, Greek, etc. used in channel titles)
@@ -703,29 +783,25 @@ async def resolve_invite(client: TelegramClient, invite_hash: str, *, join: bool
     try:
         invite = await client(CheckChatInviteRequest(invite_hash))
     except (InviteHashExpiredError, InviteHashInvalidError) as e:
-        console.print(f"[red] Invite link non valido/scaduto: {e}[/red]")
-        raise
+        ui.err(f"Invite link non valido/scaduto: {e}")
+        raise ValueError(f"Invite link expired/invalid: {e}") from e
 
     if isinstance(invite, ChatInviteAlready):
-        console.print(
-            f"[dim] Invite già accettato → {getattr(invite.chat, 'title', invite.chat)}[/dim]"
+        ui.scan_log(
+            f"Invite già accettato → {getattr(invite.chat, 'title', invite.chat)}"
         )
         return invite.chat
 
     title = getattr(invite, "title", "?")
     participants = getattr(invite, "participants_count", "?")
-    console.print(
-        f"[yellow] Canale/gruppo privato trovato via invite: "
-        f"'{title}' (≈{participants} membri). "
-        f"Il tuo account NON è ancora dentro.[/yellow]"
+    ui.scan_log(
+        f"Invite privato '{title}' (≈{participants}) — account non ancora dentro"
     )
 
     if not join:
-        console.print(
-            "[yellow] Entra prima dal client Telegram con quel link, "
-            "oppure rilancia con un target già joinato "
-            "(titolo/id). Per join automatico usa --join-invite "
-            "se esposto dal comando.[/yellow]"
+        ui.warn(
+            "Entra dal client Telegram con quel link, oppure usa --join-invite "
+            "/ un target già joinato (titolo/id)."
         )
         raise ValueError(f"Not a member of invite chat: {title}")
 
@@ -742,7 +818,7 @@ async def resolve_invite(client: TelegramClient, invite_hash: str, *, join: bool
     for attr in ("chats", "channels"):
         items = getattr(updates, attr, None) or []
         if items:
-            console.print(f"[green] Join OK → {getattr(items[0], 'title', items[0])}[/green]")
+            ui.ok(f"Join OK → {getattr(items[0], 'title', items[0])}")
             return items[0]
     raise ValueError("Joined invite but could not extract chat entity")
 
@@ -769,17 +845,15 @@ async def resolve_entity(client: TelegramClient, target: str | int, *, join_invi
             key = int(cand) if isinstance(cand, str) and re.fullmatch(r"-?\d{5,}", cand) else cand
             entity = await client.get_entity(key)
             if str(cand) != str(target):
-                console.print(
-                    f"[dim] Resolved '{target}' → {cand} "
-                    f"({type(entity).__name__})[/dim]"
+                ui.scan_log(
+                    f"Resolved '{target}' → {cand} ({type(entity).__name__})"
                 )
             return entity
         except FloodWaitError as e:
             flood_hit = True
             last_err = e
-            console.print(
-                f"[yellow] FloodWait {e.seconds}s su resolve '{cand}' — "
-                f"fallback dialog (no sleep)[/yellow]"
+            ui.scan_log(
+                f"FloodWait {e.seconds}s su resolve '{cand}' — fallback dialog"
             )
             break
         except (UsernameNotOccupiedError, UsernameInvalidError, ValueError, TypeError) as e:
@@ -817,40 +891,30 @@ async def resolve_entity(client: TelegramClient, target: str | int, *, join_invi
 
     if by_username:
         title, entity = by_username[0]
-        console.print(
-            f"[dim] Resolved '{target}' via dialog @username → {title}[/dim]"
-        )
+        ui.scan_log(f"Resolved '{target}' via dialog @username → {title}")
         return entity
     if exact:
         title, entity = exact[0]
-        console.print(
-            f"[dim] Resolved '{target}' via dialog title → {title}[/dim]"
-        )
+        ui.scan_log(f"Resolved '{target}' via dialog title → {title}")
         return entity
     if len(partial) == 1:
         title, entity = partial[0]
-        console.print(
-            f"[dim] Resolved '{target}' via dialog title → {title}[/dim]"
-        )
+        ui.scan_log(f"Resolved '{target}' via dialog title → {title}")
         return entity
     if len(partial) > 1:
         opts = ", ".join(f"'{t}'" for t, _ in partial[:6])
-        console.print(
-            f"[yellow] Titolo ambiguo '{target}' — {len(partial)} dialog match: "
-            f"{opts}. Specifica titolo esatto (con emoji/flag) o id numerico.[/yellow]"
+        ui.warn(
+            f"Titolo ambiguo '{target}' — {len(partial)} match: {opts}. "
+            "Specifica titolo esatto o id numerico."
         )
         raise ValueError(f"Ambiguous dialog title: {target} → {opts}")
 
     flood_note = " (FloodWait — retry later or use numeric id)" if flood_hit else ""
-    console.print(
-        f"[red] Cannot resolve '{target}'{flood_note}.[/red]\n"
-        f"[yellow] Public @username may have been removed/migrated "
-        f"(e.g. @noname05716 no longer exists).[/yellow]\n"
-        f"[yellow] Options:[/yellow]\n"
-        f"  1) Open Telegram, join the channel, then: -t 'NoName057(16)'\n"
-        f"  2) Use private invite: -t 'https://t.me/+HASH'\n"
-        f"  3) Use numeric id if known: -t -100xxxxxxxxxx\n"
-        f"[dim] Tried: {', '.join(candidates)} | last_error={last_err}[/dim]"
+    ui.err(f"Cannot resolve '{target}'{flood_note}.")
+    ui.tip(
+        "Username pubblico rimosso/migrato? Opzioni: entra in Telegram e usa "
+        "il titolo, invite t.me/+HASH, oppure id -100… "
+        f"| tried={', '.join(candidates)} | last_error={last_err}"
     )
     # Re-raise FloodWait so callers can short-circuit storms (hunt related refs, etc.)
     if flood_hit and isinstance(last_err, FloodWaitError):

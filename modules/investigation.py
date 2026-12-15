@@ -17,9 +17,11 @@ from rich.table import Table
 import i18n
 import ui
 import utils
+from modules import inv_session
 from modules.report_guide import confidence_of, summarize_people
 
-CASES_ROOT = Path("output/cases")
+# Investigation workspaces live under output/session/ (active session or new)
+CASES_ROOT = inv_session.SESSIONS_ROOT
 
 
 def _slug(target: str) -> str:
@@ -30,77 +32,134 @@ def _slug(target: str) -> str:
 
 
 def new_case_dir(target: str, kind: str = "target") -> Path:
-    CASES_ROOT.mkdir(parents=True, exist_ok=True)
-    stamp = datetime.utcnow().strftime("%Y%m%d_%H%M%S")
-    path = CASES_ROOT / f"{kind}_{_slug(target)}_{stamp}"
+    """Create/attach investigation run under the active session in output/session/."""
+    path = inv_session.new_investigation_dir(target, kind=kind)
     path.mkdir(parents=True, exist_ok=True)
     return path
 
 
 def write_manifest(case_dir: Path, manifest: dict) -> Path:
-    manifest = {
-        **manifest,
-        "updated_at": datetime.utcnow().isoformat() + "Z",
-        "case_dir": str(case_dir),
-    }
+    manifest["updated_at"] = datetime.utcnow().isoformat() + "Z"
+    manifest["case_dir"] = str(case_dir)
     path = case_dir / "manifest.json"
     path.write_text(json.dumps(manifest, indent=2, ensure_ascii=False, default=str), encoding="utf-8")
+    # Catalog key artifacts into the owning investigation session
+    try:
+        sess_root = inv_session.SESSIONS_ROOT.resolve()
+        resolved = case_dir.resolve()
+        sid = None
+        if sess_root in resolved.parents or resolved.parent == sess_root:
+            # case_dir is session root or runs/<id> under session
+            parts = resolved.relative_to(sess_root).parts
+            if parts:
+                sid = parts[0]
+        if sid and (inv_session.SESSIONS_ROOT / sid / "session.json").exists():
+            try:
+                rel_man = str(path.relative_to(inv_session.SESSIONS_ROOT / sid))
+            except ValueError:
+                rel_man = str(path)
+            inv_session.catalog_add(
+                "manifest",
+                rel_man,
+                title="Case manifest",
+                target=str(manifest.get("target") or ""),
+                session_id=sid,
+            )
+            for key, art in (manifest.get("artifacts") or {}).items():
+                if not art:
+                    continue
+                ap = Path(str(art))
+                try:
+                    rel = str(ap.resolve().relative_to((inv_session.SESSIONS_ROOT / sid).resolve()))
+                except Exception:
+                    rel = str(art)
+                inv_session.catalog_add(
+                    str(key),
+                    rel,
+                    title=str(key),
+                    target=str(manifest.get("target") or ""),
+                    session_id=sid,
+                )
+    except Exception:
+        pass
     return path
 
 
 def list_cases(limit: int = 30) -> list[dict]:
-    if not CASES_ROOT.exists():
-        return []
+    """List investigation sessions (output/session) — includes migrated legacy cases."""
+    inv_session.ensure_root()
+    inv_session.migrate_legacy_cases()
     rows = []
-    for d in sorted(CASES_ROOT.iterdir(), key=lambda p: p.stat().st_mtime, reverse=True):
-        if not d.is_dir():
-            continue
-        man = d / "manifest.json"
-        data = {}
-        if man.exists():
+    for s in inv_session.list_sessions(limit=limit):
+        sid = s["id"]
+        root = Path(s["path"])
+        man = {}
+        mp = root / "manifest.json"
+        if mp.exists():
             try:
-                data = json.loads(man.read_text(encoding="utf-8"))
+                man = json.loads(mp.read_text(encoding="utf-8"))
             except Exception:
-                data = {}
+                man = {}
+        # also look in latest run/
+        runs = root / "runs"
+        if runs.exists():
+            for rd in sorted(runs.iterdir(), key=lambda p: p.stat().st_mtime, reverse=True):
+                rman = rd / "manifest.json"
+                if rman.exists():
+                    try:
+                        man = json.loads(rman.read_text(encoding="utf-8"))
+                        break
+                    except Exception:
+                        pass
+        cat = inv_session.read_catalog(sid)
         rows.append(
             {
-                "dir": str(d),
-                "name": d.name,
-                "target": data.get("target") or d.name,
-                "kind": data.get("kind") or "?",
-                "created_at": data.get("created_at") or data.get("updated_at"),
-                "high": data.get("counts", {}).get("high", 0),
-                "people": data.get("counts", {}).get("people", 0),
-                "graph": data.get("artifacts", {}).get("graph"),
-                "dossier_md": data.get("artifacts", {}).get("dossier_md"),
-                "steps": data.get("steps") or [],
+                "dir": str(root),
+                "name": s.get("name") or sid,
+                "id": sid,
+                "active": s.get("active"),
+                "target": s.get("target") or man.get("target") or s.get("name") or sid,
+                "kind": man.get("kind") or s.get("kind") or "session",
+                "created_at": s.get("created_at") or man.get("created_at"),
+                "high": man.get("counts", {}).get("high", 0),
+                "people": man.get("counts", {}).get("people", 0),
+                "reports": s.get("reports") or len(cat.get("reports") or []),
+                "graph": man.get("artifacts", {}).get("graph"),
+                "dossier_md": man.get("artifacts", {}).get("dossier_md"),
+                "steps": man.get("steps") or [],
+                "catalog": cat.get("reports") or [],
             }
         )
-        if len(rows) >= limit:
-            break
     return rows
 
 
 def display_cases(rows: list[dict]) -> None:
-    ui.report_begin(i18n.t("rpt_cases"), subtitle=i18n.t("cases_sub"), kind="cases")
+    active = inv_session.get_active()
+    sub = i18n.t("cases_sub")
+    if active:
+        sub = f"{sub} · {i18n.t('sess_active_label', name=active.get('name') or active.get('id'))}"
+    ui.report_begin(i18n.t("rpt_cases"), subtitle=sub, kind="cases")
     if not rows:
         ui.warn(i18n.t("cases_empty"))
         ui.report_end()
         return
     t = Table(title=i18n.t("tbl_cases"), box=box.ROUNDED)
     t.add_column("#", justify="right", style="dim")
+    t.add_column("", width=2)
     t.add_column(i18n.t("th_date"), style="cyan")
     t.add_column(i18n.t("th_target"), style="green")
     t.add_column(i18n.t("th_kind"))
-    t.add_column(i18n.t("th_high"), justify="right")
+    t.add_column(i18n.t("th_reports"), justify="right")
     t.add_column(i18n.t("th_path"), style="dim")
     for i, r in enumerate(rows, 1):
+        mark = "●" if r.get("active") else ""
         t.add_row(
             str(i),
+            mark,
             str(r.get("created_at") or "-")[:19],
             str(r.get("target") or "-")[:36],
             str(r.get("kind") or "-"),
-            str(r.get("high") or 0),
+            str(r.get("reports") or 0),
             str(r.get("name") or "")[:40],
         )
     ui.console.print(t)
@@ -109,14 +168,23 @@ def display_cases(rows: list[dict]) -> None:
 
 
 def show_case_detail(row: dict) -> None:
+    catalog_lines = []
+    for e in (row.get("catalog") or [])[:20]:
+        catalog_lines.append(
+            f"  [{e.get('seq')}] {e.get('kind')} — {e.get('path')}"
+        )
+    catalog_txt = "\n".join(catalog_lines) if catalog_lines else "  —"
     ui.console.print(
         Panel(
-            f"[bold]{row.get('target')}[/bold]\n"
-            f"kind={row.get('kind')}  ·  high={row.get('high')}  ·  people={row.get('people')}\n"
+            f"[bold]{row.get('target')}[/bold]"
+            f"{'  [green]● ACTIVE[/green]' if row.get('active') else ''}\n"
+            f"kind={row.get('kind')}  ·  reports={row.get('reports')}  ·  "
+            f"high={row.get('high')}  ·  people={row.get('people')}\n"
             f"dir: {row.get('dir')}\n"
             f"graph: {row.get('graph') or '-'}\n"
             f"dossier: {row.get('dossier_md') or '-'}\n"
-            f"steps: {', '.join(row.get('steps') or [])}",
+            f"steps: {', '.join(row.get('steps') or [])}\n\n"
+            f"[bold]{i18n.t('sess_catalog')}[/bold]\n{catalog_txt}",
             title=i18n.t("case_detail"),
             border_style="green",
         )
@@ -171,22 +239,23 @@ async def investigate_known_target(
     ui.case_begin(target=target, case_dir=str(case_dir), label=i18n.t("case_ctx_label"))
 
     # 1) Profile
-    ui.step(1, 6, i18n.t("inv_step_profile"))
+    ui.scan_begin(f"[1/6] {i18n.t('inv_step_profile')}")
     try:
         profile = await lookup_target(client, target, join_invite=join_invite)
-        if profile:
-            display_profile(profile)
-            p_path = case_dir / "01_profile.json"
-            p_path.write_text(json.dumps(profile, indent=2, ensure_ascii=False, default=str))
-            artifacts["profile"] = str(p_path)
-            steps.append("profile")
-            try:
-                await utils.save_profile_db(profile)
-            except Exception:
-                pass
     except Exception as e:
         notes.append(f"profile: {type(e).__name__}: {e}")
         ui.err(notes[-1])
+    ui.scan_end()
+    if profile:
+        display_profile(profile)
+        p_path = case_dir / "01_profile.json"
+        p_path.write_text(json.dumps(profile, indent=2, ensure_ascii=False, default=str))
+        artifacts["profile"] = str(p_path)
+        steps.append("profile")
+        try:
+            await utils.save_profile_db(profile)
+        except Exception:
+            pass
 
     et = (profile.get("entity_type") or "").lower()
     is_user = et in ("user", "bot")
@@ -247,21 +316,25 @@ async def investigate_known_target(
 
     # MEGAGROUP → members
     if megagroup or (not broadcast and not is_user):
-        ui.step(2, 6, i18n.t("inv_step_members"))
+        ui.scan_begin(f"[2/6] {i18n.t('inv_step_members')}")
         try:
             members = await scrape_members(
                 client, target, max_members=200, join_invite=join_invite
             )
+        except Exception as e:
+            notes.append(f"members: {type(e).__name__}: {e}")
+            ui.err(notes[-1])
+        ui.scan_end()
+        if members:
             display_members(target, members, preview=30)
             m_path = case_dir / "02_members.json"
             m_path.write_text(json.dumps(members, indent=2, ensure_ascii=False, default=str))
             artifacts["members"] = str(m_path)
             steps.append("members")
-            if members:
-                try:
-                    await utils.save_members_db(members)
-                except Exception:
-                    pass
+            try:
+                await utils.save_members_db(members)
+            except Exception:
+                pass
             for m in members:
                 if m.get("is_bot"):
                     continue
@@ -272,18 +345,22 @@ async def investigate_known_target(
                         )
                     except Exception:
                         pass
-                    people.append({**m, "membership": "confirmed", "sources": m.get("sources") or ["members"]})
+                    people.append(
+                        {
+                            **m,
+                            "membership": "confirmed",
+                            "sources": m.get("sources") or ["members"],
+                        }
+                    )
             steps.append("watchlist")
-        except Exception as e:
-            notes.append(f"members: {type(e).__name__}: {e}")
-            ui.err(notes[-1])
-            # fall through to intel/people if empty
-            if not members:
-                broadcast = True
+        else:
+            # empty / failed member scrape → intel + people-hunt path
+            broadcast = True
 
     # BROADCAST / hidden → intel + people-hunt
     if broadcast or not members:
-        ui.step(3, 6, i18n.t("inv_step_intel"))
+        ui.scan_begin(f"[3/6] {i18n.t('inv_step_intel')}")
+        intel = None
         try:
             intel = await gather_channel_intel(
                 client,
@@ -292,6 +369,10 @@ async def investigate_known_target(
                 message_limit=message_limit,
                 linked_member_limit=100,
             )
+        except Exception as e:
+            notes.append(f"intel: {type(e).__name__}: {e}")
+        ui.scan_end()
+        if intel:
             display_channel_intel(intel)
             i_path = case_dir / "03_channel_intel.json"
             i_path.write_text(json.dumps(intel, indent=2, ensure_ascii=False, default=str))
@@ -300,11 +381,9 @@ async def investigate_known_target(
             g = maybe_export_graph(intel, i_path)
             if g:
                 artifacts["graph_intel"] = str(g)
-                ui.ok(i18n.t("graph_saved", path=str(g)))
-        except Exception as e:
-            notes.append(f"intel: {type(e).__name__}: {e}")
+                ui.announce_graph(g)
 
-        ui.step(4, 6, i18n.t("inv_step_people"))
+        ui.scan_begin(f"[4/6] {i18n.t('inv_step_people')}")
         try:
             ph_report = await gather_people_hunt(
                 client,
@@ -315,6 +394,11 @@ async def investigate_known_target(
                 enrich=True,
                 advanced=True,
             )
+        except Exception as e:
+            notes.append(f"people-hunt: {type(e).__name__}: {e}")
+            ph_report = {}
+        ui.scan_end()
+        if ph_report:
             display_people_hunt(ph_report)
             people = list(ph_report.get("people") or [])
             ph_path = case_dir / "04_people_hunt.json"
@@ -324,7 +408,7 @@ async def investigate_known_target(
             g = maybe_export_graph(ph_report, ph_path)
             if g:
                 artifacts["graph"] = str(g)
-                ui.ok(i18n.t("graph_saved", path=str(g)))
+                ui.announce_graph(g)
             for p in people:
                 if p.get("is_bot"):
                     continue
@@ -342,8 +426,6 @@ async def investigate_known_target(
                     except Exception:
                         pass
             steps.append("watchlist")
-        except Exception as e:
-            notes.append(f"people-hunt: {type(e).__name__}: {e}")
 
     # Graph from people aggregated so far (megagroup staff / people-hunt)
     if people and not artifacts.get("graph"):
@@ -373,23 +455,18 @@ async def investigate_known_target(
             g = maybe_export_graph(fake, ph_path)
             if g:
                 artifacts["graph"] = str(g)
-                ui.ok(i18n.t("graph_saved", path=str(g)))
+                ui.announce_graph(g)
         except Exception as e:
             notes.append(f"graph: {type(e).__name__}: {e}")
 
     # Messages + media (short)
-    ui.step(5, 6, i18n.t("inv_step_content"))
+    ui.scan_begin(f"[5/6] {i18n.t('inv_step_content')}")
+    msgs: list = []
+    media_res: list = []
     try:
         msgs = await scrape_messages(
             client, target, limit=min(40, message_limit), join_invite=join_invite
         )
-        display_messages(target, msgs, preview=8)
-        msg_path = case_dir / "05_messages.json"
-        msg_path.write_text(
-            json.dumps(serializable_messages(msgs), indent=2, ensure_ascii=False, default=str)
-        )
-        artifacts["messages"] = str(msg_path)
-        steps.append("messages")
         entity = await resolve_entity(client, target, join_invite=False)
         media_dir = case_dir / "media"
         media_dir.mkdir(exist_ok=True)
@@ -404,29 +481,41 @@ async def investigate_known_target(
             timeout_s=60,
             images_only=True,
         )
-        if media_res:
-            display_media(target, media_res, preview=10)
-            media_path = case_dir / "05_media.json"
-            media_path.write_text(json.dumps(media_res, indent=2, ensure_ascii=False, default=str))
-            artifacts["media"] = str(media_path)
-            steps.append("media")
     except Exception as e:
         notes.append(f"content: {type(e).__name__}: {e}")
+    ui.scan_end()
+    if msgs:
+        display_messages(target, msgs, preview=8)
+        msg_path = case_dir / "05_messages.json"
+        msg_path.write_text(
+            json.dumps(serializable_messages(msgs), indent=2, ensure_ascii=False, default=str)
+        )
+        artifacts["messages"] = str(msg_path)
+        steps.append("messages")
+    if media_res:
+        display_media(target, media_res, preview=10)
+        media_path = case_dir / "05_media.json"
+        media_path.write_text(json.dumps(media_res, indent=2, ensure_ascii=False, default=str))
+        artifacts["media"] = str(media_path)
+        steps.append("media")
 
     # Track fingerprint
-    ui.step(6, 6, i18n.t("inv_step_track"))
+    ui.scan_begin(f"[6/6] {i18n.t('inv_step_track')}")
+    fp = None
     try:
         fp = await build_fingerprint(
             client, target, message_sample=12, labels=["investigation"]
         )
         await save_fingerprint(fp, source="investigation")
+    except Exception as e:
+        notes.append(f"track: {type(e).__name__}: {e}")
+    ui.scan_end()
+    if fp:
         display_fingerprint(fp)
         fp_path = case_dir / "06_track.json"
         fp_path.write_text(json.dumps(fp, indent=2, ensure_ascii=False, default=str))
         artifacts["track"] = str(fp_path)
         steps.append("track")
-    except Exception as e:
-        notes.append(f"track: {type(e).__name__}: {e}")
 
     # Dossier-ish summary md
     counts = summarize_people(people)
@@ -485,7 +574,7 @@ async def investigate_known_target(
     write_manifest(case_dir, manifest)
     ui.ok(i18n.t("inv_case_saved", path=str(case_dir)))
     if artifacts.get("graph"):
-        ui.tip(i18n.t("open_graph_hint") + f" → {artifacts['graph']}")
+        ui.announce_graph(artifacts["graph"])
     ui.case_end(summary=i18n.t("inv_case_saved", path=str(case_dir)))
     return manifest
 
@@ -541,8 +630,9 @@ async def _maybe_pivot(case_dir: Path, artifacts: dict, people: list[dict], limi
     if not names:
         ui.warn(i18n.t("pivot_no_usernames"))
         return
-    ui.progress(f"Sherlock pivot × {len(names)}")
+    ui.scan_begin(f"Sherlock pivot × {len(names)}")
     results = await run_sherlock_batch(names, concurrency=1, delay=0.5, timeout=45)
+    ui.scan_end()
     display_pivot(results)
     summary = summarise_pivot(results)
     out = {

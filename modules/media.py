@@ -9,15 +9,6 @@ import piexif
 from PIL import Image
 from rich.console import Console
 from rich.panel import Panel
-from rich.progress import (
-    BarColumn,
-    DownloadColumn,
-    Progress,
-    SpinnerColumn,
-    TextColumn,
-    TimeRemainingColumn,
-    TransferSpeedColumn,
-)
 from rich.table import Table
 from rich import box
 from telethon import TelegramClient
@@ -192,12 +183,12 @@ async def download_media_from_messages(
         candidates = pool
 
     if not candidates:
-        console.print("[yellow] Nessun messaggio con media nel sample.[/yellow]")
+        ui.scan_log("Nessun messaggio con media nel sample")
         return results
 
-    console.print(
-        f"[dim]Download fino a {len(candidates)} media "
-        f"(skip se > {max_bytes // (1024 * 1024)} MiB, timeout {int(timeout_s)}s/file)[/dim]"
+    ui.scan_log(
+        f"Download fino a {len(candidates)} media "
+        f"(skip > {max_bytes // (1024 * 1024)} MiB, timeout {int(timeout_s)}s/file)"
     )
 
     for idx, item in enumerate(candidates, 1):
@@ -220,10 +211,9 @@ async def download_media_from_messages(
 
         if size is not None and max_bytes > 0 and size > max_bytes:
             mb = size / (1024 * 1024)
-            console.print(
-                f"[yellow]⏭  Skip msg {mid} ({label}) — "
-                f"{mb:.1f} MiB > limite {max_bytes // (1024 * 1024)} MiB "
-                f"(usa --max-mb per alzare)[/yellow]"
+            ui.scan_log(
+                f"Skip msg {mid} ({label}) — {mb:.1f} MiB > "
+                f"{max_bytes // (1024 * 1024)} MiB"
             )
             skipped.append(
                 {
@@ -246,47 +236,26 @@ async def download_media_from_messages(
 
         ui.progress(f"↓ [{idx}/{len(candidates)}] msg {mid}  {label}")
 
-        progress = Progress(
-            SpinnerColumn(),
-            TextColumn("[progress.description]{task.description}"),
-            BarColumn(),
-            DownloadColumn(),
-            TransferSpeedColumn(),
-            TimeRemainingColumn(),
-            console=console,
-            transient=True,
-        )
-        task_id = progress.add_task("download", total=size or None)
-
-        def _cb(received: int, total: int, *, _tid=task_id, _p=progress) -> None:
-            if total:
-                _p.update(_tid, total=total, completed=received)
-            else:
-                _p.update(_tid, completed=received)
-
         path = None
         try:
-            with progress:
-                path = await asyncio.wait_for(
-                    client.download_media(raw, file=output_dir, progress_callback=_cb),
-                    timeout=file_timeout,
-                )
+            path = await asyncio.wait_for(
+                client.download_media(raw, file=output_dir),
+                timeout=file_timeout,
+            )
         except asyncio.TimeoutError:
-            console.print(
-                f"[red]✖ Timeout {int(file_timeout)}s su msg {mid} ({label}) — salto[/red]"
+            ui.scan_log(
+                f"Timeout {int(file_timeout)}s su msg {mid} ({label}) — salto"
             )
             skipped.append({"message_id": mid, "reason": "timeout", "label": label})
             continue
         except FloodWaitError as e:
-            console.print(
-                f"[yellow] FloodWait {e.seconds}s su download msg {mid} — skip[/yellow]"
-            )
+            ui.scan_log(f"FloodWait {e.seconds}s su download msg {mid} — skip")
             skipped.append(
                 {"message_id": mid, "reason": f"FloodWait:{e.seconds}s", "label": label}
             )
             continue
         except Exception as e:
-            console.print(f"[red] Download failed msg {mid}: {e}[/red]")
+            ui.scan_log(f"Download failed msg {mid}: {e}")
             skipped.append({"message_id": mid, "reason": str(e), "label": label})
             continue
 
@@ -310,21 +279,22 @@ async def download_media_from_messages(
                 ui.progress(f"GPS found in {path}: {gps}")
 
         results.append(entry)
-        console.print(f"[green]✔ Saved media → {path}[/green]")
+        ui.scan_log(f"Saved media → {path}")
         await asyncio.sleep(0.15)
 
-    console.print(
-        f"[green] Media download complete: {len(results)} files"
-        + (f"  ·  skipped {len(skipped)}" if skipped else "")
-        + "[/green]"
+    ui.progress(
+        f"Media download complete: {len(results)} files"
+        + (f" · skipped {len(skipped)}" if skipped else "")
     )
     return results
 
 
 def display_media(target: str, results: list[dict], preview: int = 30):
-    """Show a Rich report for downloaded media / EXIF analysis."""
+    """Media report — ordered summary + table."""
+    ui.report_begin(i18n.t("rpt_media"), subtitle=str(target), kind="media")
     if not results:
-        console.print("[yellow] Nessun media da mostrare.[/yellow]")
+        ui.report_notes(["Nessun media da mostrare."])
+        ui.report_end()
         return
 
     with_gps = sum(
@@ -339,22 +309,18 @@ def display_media(target: str, results: list[dict], preview: int = 30):
         if isinstance((r.get("exif_analysis") or {}).get("exif"), dict)
     )
 
-    ui.report_begin(i18n.t("rpt_media"), subtitle=str(target), kind="media")
-    console.print(
-        Panel(
-            f"[bold cyan]Media Report: {target}[/bold cyan]\n"
-            f"Files: [bold]{len(results)}[/bold]  ·  "
-            f"EXIF parsed: {with_exif}  ·  "
-            f"GPS: {with_gps}",
-            border_style="blue",
-        )
+    ui.report_kv(
+        i18n.t("tbl_summary"),
+        [
+            ("Target", target),
+            ("Files", len(results)),
+            ("EXIF parsed", with_exif),
+            ("GPS", with_gps),
+        ],
     )
 
-
-    table = Table(
-        title=f" {i18n.t('tbl_media')} ({min(preview, len(results))}/{len(results)})",
-        box=box.ROUNDED,
-        show_lines=False,
+    table = ui.report_table(
+        f"{i18n.t('tbl_media')} ({min(preview, len(results))}/{len(results)})"
     )
     table.add_column("#", style="dim", width=4, justify="right")
     table.add_column(i18n.t("th_msg_id"), style="cyan", width=8)
@@ -384,10 +350,12 @@ def display_media(target: str, results: list[dict], preview: int = 30):
             detail,
         )
 
-    console.print(table)
+    ui.report_print(table)
     if len(results) > preview:
-        console.print(
-            f"[dim]… altri {len(results) - preview} file non mostrati "
-            f"(aumenta --preview o salva JSON per la lista completa).[/dim]"
+        ui.report_notes(
+            [
+                f"… altri {len(results) - preview} file non mostrati "
+                "(aumenta --preview o salva JSON)."
+            ]
         )
     ui.report_end()

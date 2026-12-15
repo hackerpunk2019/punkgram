@@ -26,7 +26,13 @@ from rich.panel import Panel
 from rich.table import Table
 from rich import box
 from telethon import TelegramClient
-from telethon.errors import ChatAdminRequiredError, FloodWaitError, UserNotParticipantError
+from telethon.errors import (
+    ChatAdminRequiredError,
+    FloodWaitError,
+    InviteHashExpiredError,
+    InviteHashInvalidError,
+    UserNotParticipantError,
+)
 from telethon.tl.functions.channels import GetFullChannelRequest, GetParticipantRequest, GetParticipantsRequest
 from telethon.tl.functions.contacts import SearchRequest
 from telethon.tl.functions.messages import (
@@ -168,11 +174,31 @@ async def _safe_participants(
         return [], f"{type(e).__name__}: {e}"
 
 
+# Normalized invite health labels (no traceback surface)
+INVITE_HEALTH_LABELS = {
+    "valid": "valid",
+    "preview": "valid",
+    "peek": "valid",
+    "already_member": "already_member",
+    "expired": "expired",
+    "invalid": "invalid",
+    "no_invite_hash": "no_invite_hash",
+    "error": "error",
+}
+
+
+def normalize_invite_health(status: str | None) -> str:
+    if not status:
+        return "unknown"
+    return INVITE_HEALTH_LABELS.get(status, status)
+
+
 async def hunt_invite_peek(client: TelegramClient, target: str) -> dict:
     """Peek private invite without requiring membership — sample participants."""
     out = {
         "invite_hash": None,
         "status": None,
+        "health": None,
         "title": None,
         "about": None,
         "participants_count": None,
@@ -183,19 +209,32 @@ async def hunt_invite_peek(client: TelegramClient, target: str) -> dict:
     invite_hash = _extract_invite_hash(target)
     if not invite_hash:
         out["status"] = "no_invite_hash"
+        out["health"] = "no_invite_hash"
         out["error"] = "Target non è un link invite t.me/+..."
         return out
 
     out["invite_hash"] = invite_hash
     try:
         invite = await client(CheckChatInviteRequest(invite_hash))
+    except InviteHashExpiredError as e:
+        out["status"] = "expired"
+        out["health"] = "expired"
+        out["error"] = str(e)
+        return out
+    except InviteHashInvalidError as e:
+        out["status"] = "invalid"
+        out["health"] = "invalid"
+        out["error"] = str(e)
+        return out
     except Exception as e:
         out["status"] = "error"
+        out["health"] = "error"
         out["error"] = f"{type(e).__name__}: {e}"
         return out
 
     if isinstance(invite, ChatInviteAlready):
         out["status"] = "already_member"
+        out["health"] = "already_member"
         out["already_member"] = True
         chat = invite.chat
         out["title"] = getattr(chat, "title", None)
@@ -204,11 +243,13 @@ async def hunt_invite_peek(client: TelegramClient, target: str) -> dict:
 
     if isinstance(invite, ChatInvitePeek):
         out["status"] = "peek"
+        out["health"] = "valid"
         out["title"] = getattr(invite.chat, "title", None)
         return out
 
     if isinstance(invite, ChatInvite):
         out["status"] = "preview"
+        out["health"] = "valid"
         out["title"] = invite.title
         out["about"] = getattr(invite, "about", None)
         out["participants_count"] = invite.participants_count
@@ -218,7 +259,40 @@ async def hunt_invite_peek(client: TelegramClient, target: str) -> dict:
         return out
 
     out["status"] = type(invite).__name__
+    out["health"] = normalize_invite_health(out["status"])
     return out
+
+
+def display_invite_health(peek: dict, *, target: str | None = None) -> None:
+    """Report-phase table for invite link health (no stack traces)."""
+    health = peek.get("health") or normalize_invite_health(peek.get("status"))
+    style = {
+        "valid": "green",
+        "already_member": "cyan",
+        "expired": "red",
+        "invalid": "red",
+        "no_invite_hash": "yellow",
+        "error": "red",
+        "unknown": "dim",
+    }.get(health, "white")
+    ui.report_begin(
+        i18n.t("rpt_invite_health"),
+        subtitle=str(target or peek.get("invite_hash") or ""),
+        kind="invite",
+    )
+    ui.report_kv(
+        i18n.t("tbl_invite_health"),
+        [
+            ("health", f"[{style}]{health}[/{style}]"),
+            ("status", peek.get("status")),
+            ("hash", peek.get("invite_hash")),
+            ("title", peek.get("title")),
+            ("participants≈", peek.get("participants_count")),
+            ("sample", len(peek.get("people") or [])),
+            ("error", peek.get("error")),
+        ],
+    )
+    ui.report_end()
 
 
 async def hunt_admins_bots(client: TelegramClient, entity) -> dict:
@@ -272,9 +346,8 @@ async def hunt_alphabet_search(
             out["stopped"] = True
             break
         except FloodWaitError as e:
-            console.print(
-                f"[yellow] FloodWait {e.seconds}s su alphabet '{ch}' — "
-                f"stop alphabet (niente sleep-loop).[/yellow]"
+            ui.scan_log(
+                f"FloodWait {e.seconds}s su alphabet '{ch}' — stop alphabet"
             )
             out["error"] = f"FloodWaitError({e.seconds}s) — alphabet aborted"
             out["stopped"] = True
@@ -309,8 +382,8 @@ async def hunt_contacts_search(client: TelegramClient, query: str, *, limit: int
     try:
         res = await client(SearchRequest(q=query.strip()[:100], limit=limit))
     except FloodWaitError as e:
-        console.print(
-            f"[yellow] FloodWait {e.seconds}s on contacts.Search('{query}') — skip[/yellow]"
+        ui.scan_log(
+            f"FloodWait {e.seconds}s on contacts.Search('{query}') — skip"
         )
         out["error"] = f"FloodWaitError({e.seconds}s) — aborted"
         return out
@@ -363,9 +436,8 @@ async def _resolve_username_resilient(
             "role": "channel/chat",
         }
     except FloodWaitError as e:
-        console.print(
-            f"[dim] ResolveUsername @{uname} FloodWait {e.seconds}s → "
-            f"fallback contacts.Search[/dim]"
+        ui.scan_log(
+            f"ResolveUsername @{uname} FloodWait {e.seconds}s → contacts.Search"
         )
     except Exception:
         pass
@@ -394,9 +466,7 @@ async def _resolve_username_resilient(
             row = _user_row(exact, source=f"{source}+contacts_fallback")
             return row
     except FloodWaitError as e:
-        console.print(
-            f"[dim] contacts.Search @{uname} FloodWait {e.seconds}s — skip[/dim]"
-        )
+        ui.scan_log(f"contacts.Search @{uname} FloodWait {e.seconds}s — skip")
     except Exception:
         pass
     return None
@@ -796,7 +866,7 @@ async def hunt_invite_peek_with_session(
         "invite_peek": None,
     }
 
-    console.print(f"[bold yellow]⚠ {INVITE_PEEK_WARNING}[/bold yellow]")
+    ui.warn(INVITE_PEEK_WARNING)
 
     invite_hash = _extract_invite_hash(invite_target)
     if not invite_hash:
@@ -848,9 +918,8 @@ async def hunt_invite_peek_with_session(
                 f"Usa un account diverso oppure fai leave dal canale su quella sessione."
             )
         elif out["people"]:
-            console.print(
-                f"[green] Peek OK via «{peek_session}» → "
-                f"{len(out['people'])} utenti sample[/green]"
+            ui.scan_log(
+                f"Peek OK via «{peek_session}» → {len(out['people'])} utenti sample"
             )
     except Exception as e:
         out["status"] = "error"
@@ -1036,7 +1105,7 @@ async def gather_people_hunt(
         )
     elif report["invite_peek"].get("status") == "already_member":
         report["notes"].append(INVITE_PEEK_WARNING)
-        console.print(f"[bold yellow]⚠ {INVITE_PEEK_WARNING}[/bold yellow]")
+        ui.warn(INVITE_PEEK_WARNING)
     elif report["invite_peek"].get("status") == "no_invite_hash":
         report["notes"].append(
             "Nessun invite hash nel target. Per peek: passa -t 'https://t.me/+HASH' "
@@ -1063,7 +1132,7 @@ async def gather_people_hunt(
                     "(e account non joinato via --peek-session, oppure leave dal canale)."
                 ),
             }
-            console.print(f"[bold yellow]⚠ {INVITE_PEEK_WARNING}[/bold yellow]")
+            ui.warn(INVITE_PEEK_WARNING)
         else:
             adv_peek = await hunt_invite_peek_with_session(
                 peek_target, peek_session=peek_session
@@ -1164,8 +1233,8 @@ async def gather_people_hunt(
             report["notes"].append(
                 f"Linked discussion skip: FloodWait {e.seconds}s (no sleep-loop)."
             )
-            console.print(
-                f"[yellow] FloodWait {e.seconds}s su linked discussion — skip[/yellow]"
+            ui.scan_log(
+                f"FloodWait {e.seconds}s su linked discussion — skip"
             )
         except Exception as e:
             report["api_status"]["linked_discussion"] = f"{type(e).__name__}: {e}"
@@ -1550,81 +1619,115 @@ def display_people_hunt(report: dict):
         kind="people",
     )
     print_howto("people")
-    console.print(
-        Panel(
-            f"[bold cyan]People Hunt: {ch.get('title') or report.get('queried_target')}[/bold cyan]\n"
-            f"id={ch.get('id')}  ·  broadcast={ch.get('broadcast')}  ·  "
-            f"megagroup={ch.get('megagroup')}  ·  "
-            f"can_view_participants={ch.get('can_view_participants')}\n"
-            f"people_found=[bold]{len(report.get('people') or [])}[/bold]",
-            border_style="magenta",
-        )
-    )
+    try:
+        from modules.channel_geo import apply_geo_to_channel, format_geo_label
 
+        if ch and not ch.get("geo"):
+            apply_geo_to_channel(ch)
+        geo_txt = format_geo_label(ch) if ch else "?"
+    except Exception:
+        geo_txt = "?"
+    ui.report_kv(
+        i18n.t("tbl_summary"),
+        [
+            ("Title", ch.get("title") or report.get("queried_target")),
+            ("ID", ch.get("id")),
+            (i18n.t("th_geo_full"), geo_txt),
+            ("Broadcast", ch.get("broadcast")),
+            ("Megagroup", ch.get("megagroup")),
+            ("can_view_participants", ch.get("can_view_participants")),
+            ("people_found", len(report.get("people") or [])),
+        ],
+    )
 
     print_legend_people()
     print_people_summary(report.get("people") or [])
 
-    # API status matrix
-    st = Table(title=i18n.t("tbl_api_status"), box=box.ROUNDED)
+    st = ui.report_table(i18n.t("tbl_api_status"))
+    st.add_column("#", style="dim", justify="right", width=4)
     st.add_column(i18n.t("th_path"), style="cyan")
     st.add_column(i18n.t("th_result"))
-    for k, v in (report.get("api_status") or {}).items():
-        st.add_row(k, str(v))
-    console.print(st)
+    for i, (k, v) in enumerate((report.get("api_status") or {}).items(), 1):
+        st.add_row(str(i), k, str(v))
+    if st.row_count:
+        ui.report_print(st)
 
-    for note in report.get("notes") or []:
-        console.print(f"[yellow]• {note}[/yellow]")
+    ui.report_notes(report.get("notes"))
 
     peek = report.get("invite_peek") or {}
     if peek.get("status"):
-        console.print(
-            f"[dim]Invite peek: status={peek.get('status')}  "
-            f"title={peek.get('title')}  "
-            f"count≈{peek.get('participants_count')}  "
-            f"sample={len(peek.get('people') or [])}[/dim]"
+        ui.report_kv(
+            "Invite peek",
+            [
+                ("health", peek.get("health") or normalize_invite_health(peek.get("status"))),
+                ("status", peek.get("status")),
+                ("title", peek.get("title")),
+                ("participants≈", peek.get("participants_count")),
+                ("sample", len(peek.get("people") or [])),
+                ("error", peek.get("error")),
+            ],
         )
     adv = report.get("invite_peek_advanced") or {}
     if adv:
-        console.print(
-            f"[dim]Invite peek advanced: status={adv.get('status')}  "
-            f"session={adv.get('peek_session') or '-'}  "
-            f"sample={len(adv.get('people') or [])}[/dim]"
+        ui.report_kv(
+            "Invite peek advanced",
+            [
+                ("status", adv.get("status")),
+                ("session", adv.get("peek_session") or "-"),
+                ("sample", len(adv.get("people") or [])),
+                ("warning", adv.get("warning")),
+            ],
         )
-        if adv.get("warning"):
-            console.print(f"[bold yellow]⚠ {adv['warning']}[/bold yellow]")
 
     react = report.get("reactions") or {}
     if react.get("people_count"):
-        console.print(
-            f"[dim]Reactions: checked={react.get('messages_checked')}  "
-            f"with_react={react.get('messages_with_reactions')}  "
-            f"people={react.get('people_count')}[/dim]"
+        ui.report_kv(
+            "Reactions",
+            [
+                ("messages_checked", react.get("messages_checked")),
+                ("with_reactions", react.get("messages_with_reactions")),
+                ("people", react.get("people_count")),
+            ],
         )
     fwd = report.get("forwards") or {}
     if fwd.get("forwards_found"):
-        console.print(
-            f"[dim]Forwards: found={fwd.get('forwards_found')}  "
-            f"users={fwd.get('people_count')}  "
-            f"channels={len(fwd.get('channels') or [])}[/dim]"
+        ui.report_kv(
+            "Forwards",
+            [
+                ("found", fwd.get("forwards_found")),
+                ("users", fwd.get("people_count")),
+                ("channels", len(fwd.get("channels") or [])),
+            ],
         )
     hr = report.get("homonym_replies") or {}
     if hr.get("homonym_groups") or hr.get("people_count"):
-        console.print(
-            f"[dim]Homonym/replies: groups={len(hr.get('homonym_groups') or [])}  "
-            f"people={hr.get('people_count')}  "
-            f"msgs_with_replies={hr.get('messages_with_replies')}[/dim]"
+        ui.report_kv(
+            "Homonym / replies",
+            [
+                ("groups", len(hr.get("homonym_groups") or [])),
+                ("people", hr.get("people_count")),
+                ("msgs_with_replies", hr.get("messages_with_replies")),
+            ],
         )
-        for g in (hr.get("homonym_groups") or [])[:6]:
-            console.print(
-                f"[dim]  · {g.get('title')} "
-                f"@{g.get('username') or '-'} "
-                f"mega={g.get('megagroup')}[/dim]"
-            )
+        groups = hr.get("homonym_groups") or []
+        if groups:
+            gt = ui.report_table("Homonym groups")
+            gt.add_column("#", style="dim", justify="right", width=4)
+            gt.add_column(i18n.t("th_title"))
+            gt.add_column(i18n.t("th_username"), style="green")
+            gt.add_column("mega")
+            for i, g in enumerate(groups[:6], 1):
+                gt.add_row(
+                    str(i),
+                    str(g.get("title") or "-")[:40],
+                    f"@{g['username']}" if g.get("username") else "-",
+                    str(g.get("megagroup")),
+                )
+            ui.report_print(gt)
 
     people = report.get("people") or []
     if not people:
-        console.print("[yellow] Nessuna identità aggregata.[/yellow]")
+        ui.report_notes(["Nessuna identità aggregata."])
         ui.report_end()
         return
 
@@ -1638,7 +1741,7 @@ def display_people_hunt(report: dict):
         ),
     )
 
-    table = Table(title=i18n.t("tbl_people", n=len(people)), box=box.ROUNDED)
+    table = ui.report_table(i18n.t("tbl_people", n=len(people)))
     table.add_column("#", style="dim", width=4, justify="right")
     table.add_column(i18n.t("th_confidence"), style="bold", width=8)
     table.add_column(i18n.t("th_role"), style="magenta", width=10)
@@ -1678,8 +1781,10 @@ def display_people_hunt(report: dict):
             src_txt,
             about or "-",
         )
-    console.print(table)
+    ui.report_print(table)
+    extra_notes = []
     if len(people) > 60:
-        console.print(f"[dim]… altri {len(people) - 60} in JSON.[/dim]")
-    console.print(f"[dim]{i18n.t('open_graph_hint')}[/dim]")
+        extra_notes.append(f"… altri {len(people) - 60} in JSON.")
+    extra_notes.append(i18n.t("open_graph_hint"))
+    ui.report_notes(extra_notes)
     ui.report_end()

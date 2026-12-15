@@ -5,8 +5,31 @@ Author: [@hackerpunk2019](https://github.com/hackerpunk2019) — PhD Curzi Ferna
 
 Format: newest first.
 
+## v0.5.1-test — 2026-12-15
+
+- **Home UI**: compact header on loop; dual card (investigation session vs Telegram auth) with reports/next seq/last report
+- **Boot UI**: slim identity under logo (no fat Tool/Version/Tagline panel); credits moved to System → 4; resume without duplicate ✔ line
+- **Menus reorganized**: main `0–7` contiguous (System=7); advanced pivot=`11`; system `1–5`; sessions table menu
+- **Persistent Telethon client** (menu): one connect for the menu lifetime; CLI stays ephemeral (connect/reclaim per command)
+- **Sticky menu event loop**: `run_async()` reuses one loop — fixes Telethon `event loop must not change after connection` on menu 2 / chain
+- **Pack relevance**: expanded lexicon + relaxed query match (ransomware/stealers/carding/documents); discovery shows channel table with clickable `t.me` links
+- **Clickable graphs**: `ui.announce_graph` / `path_link` → OSC-8 `file://` links on all graph exports (chain, intel, people, save)
+- **Members≈ column**: cybercrime / track / chain dossier show `participants_count` (GetFullChannel enrich when Search omits it)
+- **Nazionalità≈ / Geo≈**: heuristic country/language from title/@/about/flags (`modules/channel_geo.py`); table col `CC` (ISO) + kv `Nazionalità≈` under cybercrime; also track / chain / intel / people-hunt
+- **Atomic catalog seq**: `next_seq` + flock; `propose_report_path` peeks only; `allocate_report_path` consumes on real save
+- **Session ZIP export**: menu **4 → 7** packs `reports/`, graphs, dossier, manifest
+- **Invite health**: expired/invalid/already_member/valid table before join; no InviteHash traceback
+- **Tests**: catalog seq + export zip + invite health + home UI
+
 ## v0.5.0-test — 2026-12-15
 
+- **Report tables**: all `display_*` use ordered Rich tables (`ui.report_kv` / `report_notes` / `report_table`); no free-form scan chatter inside REPORT fences; fixed related-dialogs / soft-scanned print-in-loop bugs
+- **Investigation sessions**: managed store under `output/session/` (`session.json` + `catalog.json` + `reports/`); menu **4** create/open/close/cleanup; guided runs attach to active session
+- **Leftover cleanup**: migrate `output/cases/` → `output/session/`; delete unmanaged loose JSON/HTML under `output/`
+- **UX SCAN/REPORT**: single Live Status line during collection; `report_begin`/`report_end` fences; module chatter → `ui.scan_log` (no scroll mix)
+- **Investigation flow**: `scan_begin` → gather → `scan_end` → `display_*` per step (menu 1)
+- **i18n**: `scan_working`, `scan_done`, `report_end_badge` (en/it)
+- **Tests**: `tests/test_ui_phases.py` (phase transitions + scan_log quiet)
 - **Git**: local repo repaired and synced to `hackerpunk2019/punkgram`
 - **CI**: GitHub Actions (`py_compile` + pytest) + `requirements-dev.txt`
 - **Unit tests**: `tests/` for input_gate, packs, confidence, PDF, forward-chain

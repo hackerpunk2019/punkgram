@@ -41,13 +41,14 @@ def parse_last_seen(status) -> str:
 async def lookup_target(client: TelegramClient, target: str, join_invite: bool = False) -> dict:
     try:
         entity = await resolve_entity(client, target, join_invite=join_invite)
-    except (UsernameNotOccupiedError, ValueError):
-        console.print(f"[red] '{target}' does not exist / non risolvibile.[/red]")
+    except (UsernameNotOccupiedError, ValueError) as e:
+        # Invite expired/invalid already printed via ui.err in resolve_invite
+        detail = str(e)
+        if "Invite" not in detail and "invite" not in detail:
+            ui.err(f"'{target}' does not exist / non risolvibile.")
         return {}
     except FloodWaitError as e:
-        console.print(
-            f"[yellow] FloodWait {e.seconds}s su resolve — abort (no sleep)[/yellow]"
-        )
+        ui.scan_log(f"FloodWait {e.seconds}s su resolve — abort (no sleep)")
         return {}
 
     result = {
@@ -121,79 +122,81 @@ async def lookup_target(client: TelegramClient, target: str, join_invite: bool =
 
 
 def display_profile(data: dict):
-    """Beautifully display the profile using Rich."""
+    """Profile report — ordered key/value + common-chats table."""
     if not data:
         return
 
     ui.report_begin(i18n.t("rpt_profile"), subtitle=str(data.get("queried_target") or ""), kind="profile")
-    console.print(
-        Panel(
-            f"[bold cyan]Profile Lookup: {data.get('queried_target')}[/bold cyan]",
-            border_style="blue",
-        )
+    ui.report_kv(
+        i18n.t("tbl_entity"),
+        [
+            ("Type", data.get("entity_type")),
+            ("ID", data.get("id")),
+            (
+                "Title / Name",
+                f"{data.get('first_name', '')} {data.get('last_name', '')}".strip()
+                or data.get("title"),
+            ),
+            (
+                "Username",
+                f"@{data.get('username')}"
+                if data.get("username") not in (None, "None")
+                else "None",
+            ),
+            ("Participants", data.get("participants_count")),
+            ("Verified", "Yes" if data.get("is_verified") else "No"),
+            ("Scam", "Yes" if data.get("is_scam") else "No"),
+            ("Premium", "Yes" if data.get("is_premium") else "No"),
+            ("Last Seen", data.get("last_seen")),
+            ("Bio / Description", data.get("bio") or data.get("description") or "-"),
+            ("Phone", data.get("phone")),
+            ("Common chats", data.get("common_chats_count")),
+            ("Profile Photo", data.get("profile_photo", "-")),
+        ],
     )
 
-
-    table = Table(title=f" {i18n.t('tbl_entity')}", box=box.ROUNDED, show_header=False)
-    table.add_column(i18n.t("th_field"), style="bold cyan", width=20)
-    table.add_column(i18n.t("th_value"), style="white")
-
-    fields = [
-        ("Type", data.get("entity_type")),
-        ("ID", str(data.get("id"))),
-        (
-            "Title / Name",
-            f"{data.get('first_name', '')} {data.get('last_name', '')}".strip()
-            or data.get("title"),
-        ),
-        (
-            "Username",
-            f"@{data.get('username')}" if data.get("username") not in (None, "None") else "None",
-        ),
-        (
-            "Participants",
-            str(data.get("participants_count"))
-            if data.get("participants_count") is not None
-            else None,
-        ),
-        ("Verified", "Yes" if data.get("is_verified") else "No"),
-        ("Scam", "Yes" if data.get("is_scam") else "No"),
-        ("Premium", "Yes" if data.get("is_premium") else "No"),
-        ("Last Seen", data.get("last_seen")),
-        ("Bio / Description", data.get("bio") or data.get("description") or "-"),
-        ("Phone", data.get("phone")),
-        ("Common chats", data.get("common_chats_count")),
-        ("Profile Photo", data.get("profile_photo", "-")),
-    ]
-
-    for field, value in fields:
-        if value is not None:
-            table.add_row(field, str(value))
-
-    console.print(table)
-
-    phone = data.get("phone")
-    if phone in (None, "", "hidden", "-"):
-        ui.tip(
-            "Phone hidden = atteso (privacy Telegram). "
-            "Visibile solo se il numero è in rubrica della sessione / privacy lo permette."
-        )
+    notes = []
+    et = str(data.get("entity_type") or "").lower()
+    if et in ("user", "bot") or "phone" in data:
+        phone = data.get("phone")
+        if phone in (None, "", "hidden", "-"):
+            notes.append(
+                "Phone hidden = atteso (privacy Telegram). "
+                "Visibile solo se in rubrica / privacy lo permette."
+            )
 
     exif = data.get("profile_photo_exif") or {}
     if exif.get("maps_url") or exif.get("gps"):
-        ui.ok(f"GPS su foto profilo: {exif.get('maps_url') or exif.get('gps')}")
+        notes.append(f"GPS su foto profilo: {exif.get('maps_url') or exif.get('gps')}")
     elif isinstance(exif.get("exif"), dict) or exif.get("exif") not in (
         None,
         "No EXIF data found",
         "-",
     ):
-        ui.tip("Foto profilo: EXIF presente ma senza GPS.")
+        notes.append("Foto profilo: EXIF presente ma senza GPS.")
+    ui.report_notes(notes)
 
-    for ch in (data.get("common_chats") or [])[:8]:
-        uname = f"@{ch['username']}" if ch.get("username") else "-"
-        console.print(
-            f"[dim]  common[/dim] {ch.get('title')} {uname} "
-            f"mega={ch.get('megagroup')} id={ch.get('id')}"
-        )
+    commons = (data.get("common_chats") or [])[:8]
+    if commons:
+        ct = ui.report_table(i18n.t("tbl_common_chats"))
+        ct.add_column("#", style="dim", justify="right", width=4)
+        ct.add_column("ID", style="dim")
+        ct.add_column(i18n.t("th_target"), style="green")
+        ct.add_column("@", style="cyan")
+        ct.add_column("Type", style="dim")
+        for i, ch in enumerate(commons, 1):
+            kind = (
+                "megagroup"
+                if ch.get("megagroup")
+                else ("broadcast" if ch.get("broadcast") else "chat")
+            )
+            ct.add_row(
+                str(i),
+                str(ch.get("id") or "-"),
+                str(ch.get("title") or "-")[:48],
+                f"@{ch['username']}" if ch.get("username") else "-",
+                kind,
+            )
+        ui.report_print(ct)
 
     ui.report_end()

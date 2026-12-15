@@ -202,7 +202,7 @@ python punkgram.py lang en          # or: it
 
 **Isolated sessions:** each process clones `SESSION_NAME.session` into `sessions/<name>/run_<pid>_*.session`, works on the clone, syncs auth back on exit, then deletes the clone.
 
-Login check: menu **9 System → 11 TEST**. Config: **9 → 12**.
+Login check: menu **7 System → 1 TEST**. Config: **7 → 2**.
 
 ![Setup](screenshots/03-setup.png)
 
@@ -473,7 +473,7 @@ python punkgram.py web
 python punkgram.py menu
 ```
 
-Connection test = System → **11** (also shows isolated `run_id`). Session cleanup = System → **16**.
+Connection test = System → **1** (also shows isolated `run_id`). Session cleanup = System → **5**.
 
 ---
 

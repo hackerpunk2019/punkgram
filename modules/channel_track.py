@@ -167,6 +167,13 @@ async def build_fingerprint(
         photo = getattr(fc, "chat_photo", None) or getattr(entity, "photo", None)
         fp["photo_id"] = getattr(photo, "photo_id", None) or getattr(photo, "id", None)
 
+    try:
+        from modules.channel_geo import apply_geo_to_channel
+
+        apply_geo_to_channel(fp)
+    except Exception:
+        pass
+
     authors: dict[str, int] = {}
     hashes: list[str] = []
     snippets: list[str] = []
@@ -681,93 +688,130 @@ async def _refresh_from_entity(client, ent, labels, *, source: str):
 
 
 def display_fingerprint(fp: dict):
-    ui.report_begin(i18n.t("rpt_track_fp"), subtitle=str(fp.get("title") or fp.get("channel_id") or ""), kind="track")
-    console.print(
-        Panel(
-            f"[bold cyan]Fingerprint[/bold cyan]  id={fp.get('channel_id')}\n"
-            f"title={fp.get('title')}  ·  @{fp.get('username') or '-'}  ·  "
-            f"broadcast={fp.get('broadcast')}\n"
-            f"about_hash={fp.get('about_hash')}  ·  photo_id={fp.get('photo_id')}  ·  "
-            f"linked={fp.get('linked_chat_id')}\n"
-            f"labels={fp.get('labels') or []}  ·  "
-            f"authors={fp.get('post_authors') or []}\n"
-            f"content_hashes={len(fp.get('content_hashes') or [])}  ·  "
-            f"first_seen={fp.get('first_seen')}  ·  last_seen={fp.get('last_seen')}",
-            border_style="magenta",
-        )
+    ui.report_begin(
+        i18n.t("rpt_track_fp"),
+        subtitle=str(fp.get("title") or fp.get("channel_id") or ""),
+        kind="track",
     )
-    if fp.get("about"):
-        console.print(Panel(fp["about"][:500], title="About", border_style="blue"))
+    ui.report_kv(
+        i18n.t("tbl_summary"),
+        [
+            ("channel_id", fp.get("channel_id")),
+            ("title", fp.get("title")),
+            ("username", f"@{fp['username']}" if fp.get("username") else "-"),
+            ("participants≈", fp.get("participants_count")),
+            (
+                i18n.t("th_geo_full"),
+                (
+                    f"{fp.get('geo')} · {fp.get('geo_label')} ({fp.get('geo_confidence')})"
+                    if fp.get("geo") and fp.get("geo") != "UNK"
+                    else "?"
+                ),
+            ),
+            ("broadcast", fp.get("broadcast")),
+            ("about_hash", fp.get("about_hash")),
+            ("photo_id", fp.get("photo_id")),
+            ("linked", fp.get("linked_chat_id")),
+            ("labels", fp.get("labels") or []),
+            ("authors", fp.get("post_authors") or []),
+            ("content_hashes", len(fp.get("content_hashes") or [])),
+            ("first_seen", fp.get("first_seen")),
+            ("last_seen", fp.get("last_seen")),
+            ("about", (fp.get("about") or "-")[:500]),
+        ],
+    )
     ui.report_end()
 
 
 def display_track_list(rows: list[dict]):
     ui.report_begin(i18n.t("rpt_track_list"), kind="track")
+    ui.report_kv(i18n.t("tbl_summary"), [("fingerprints", len(rows))])
+    t = ui.report_table(i18n.t("tbl_fingerprints", n=len(rows)))
+    t.add_column("#", style="dim", justify="right", width=3, no_wrap=True)
+    t.add_column(i18n.t("th_geo"), style="bold bright_green", width=4, justify="center", no_wrap=True)
+    t.add_column(i18n.t("th_members"), justify="right", style="bright_green", width=8, no_wrap=True)
+    t.add_column(i18n.t("th_username"), style="green", no_wrap=True, max_width=18)
+    t.add_column(i18n.t("th_title"), overflow="ellipsis", max_width=28)
+    t.add_column(i18n.t("th_labels"), style="magenta", max_width=16, overflow="ellipsis")
+    t.add_column(i18n.t("th_last"), style="dim", width=19, no_wrap=True)
+    t.add_column(i18n.t("th_id"), style="dim cyan", width=10, no_wrap=True)
+    ordered = sorted(rows, key=lambda r: str(r.get("last_seen") or ""), reverse=True)
+    for i, r in enumerate(ordered[:80], 1):
+        from modules.channel_geo import apply_geo_to_channel, format_geo_cell
 
-    t = Table(title=i18n.t("tbl_fingerprints", n=len(rows)), box=box.ROUNDED)
-    t.add_column(i18n.t("th_id"), style="cyan")
-    t.add_column(i18n.t("th_username"), style="green")
-    t.add_column(i18n.t("th_title"))
-    t.add_column(i18n.t("th_labels"), style="magenta")
-    t.add_column(i18n.t("th_last"), style="dim")
-    for r in rows[:80]:
+        if not r.get("geo"):
+            apply_geo_to_channel(r)
+        n_mem = r.get("participants_count")
         t.add_row(
-            str(r.get("channel_id")),
+            str(i),
+            format_geo_cell(r, compact=True),
+            str(n_mem) if n_mem is not None else "?",
             f"@{r['username']}" if r.get("username") else "-",
-            (r.get("title") or "-")[:40],
-            ",".join(r.get("labels") or [])[:24] or "-",
+            (r.get("title") or "-")[:28],
+            ",".join(r.get("labels") or [])[:16] or "-",
             str(r.get("last_seen") or "-")[:19],
+            str(r.get("channel_id") or "-"),
         )
-    console.print(t)
+    ui.report_print(t)
     ui.report_end()
 
 
 def display_resolve(result: dict):
     st = result.get("status")
-    color = {"found": "green", "probable": "yellow", "not_found": "red", "unknown": "red"}.get(
-        st, "white"
-    )
     ui.report_begin(i18n.t("rpt_track_resolve"), subtitle=str(st or ""), kind="track")
-    console.print(
-        Panel(
-            f"[{color}]status={st}[/{color}]  method={result.get('method')}\n"
-            f"channel_id={result.get('channel_id')}\n"
-            f"fingerprint={result.get('fingerprint')}\n"
-            f"entity={result.get('entity')}",
-            title="Re-resolve",
-            border_style=color,
-        )
+    ui.report_kv(
+        i18n.t("tbl_summary"),
+        [
+            ("status", st),
+            ("method", result.get("method")),
+            ("channel_id", result.get("channel_id")),
+            ("fingerprint", result.get("fingerprint")),
+            ("entity", result.get("entity")),
+        ],
     )
-    for n in result.get("notes") or []:
-        console.print(f"[yellow]• {n}[/yellow]")
-    for a in result.get("attempts") or []:
-        mark = "✔" if a.get("ok") else "✖"
-        console.print(f"  {mark} {a.get('method')}  {a.get('error') or ''}")
+    ui.report_notes(result.get("notes"))
+
+    attempts = result.get("attempts") or []
+    if attempts:
+        at = ui.report_table("Attempts")
+        at.add_column("#", style="dim", justify="right", width=4)
+        at.add_column("OK", justify="center")
+        at.add_column("method", style="cyan")
+        at.add_column("error", style="yellow")
+        for i, a in enumerate(attempts, 1):
+            at.add_row(
+                str(i),
+                "✔" if a.get("ok") else "✖",
+                str(a.get("method") or "-"),
+                str(a.get("error") or "-")[:60],
+            )
+        ui.report_print(at)
+
     cands = result.get("candidates") or []
     if cands:
-
-        ct = Table(
-            title=i18n.t("tbl_candidates"),
-            box=box.ROUNDED,
-        )
+        ct = ui.report_table(i18n.t("tbl_candidates"))
+        ct.add_column("#", style="dim", justify="right", width=4)
         ct.add_column(i18n.t("th_score"), justify="right")
         ct.add_column(i18n.t("th_id"), style="cyan")
         ct.add_column(i18n.t("th_username"), style="green")
         ct.add_column(i18n.t("th_title"))
         ct.add_column(i18n.t("th_via"), style="dim")
-        for c in cands[:15]:
+        ordered = sorted(cands, key=lambda c: -int(c.get("score") or 0))
+        for i, c in enumerate(ordered[:15], 1):
             ct.add_row(
+                str(i),
                 str(c.get("score")),
                 str(c.get("id")),
                 f"@{c['username']}" if c.get("username") else "-",
                 (c.get("title") or "-")[:36],
                 str(c.get("via") or "-"),
             )
-        console.print(ct)
+        ui.report_print(ct)
     elif st in ("not_found", "unknown"):
-        console.print(
-            "[dim]Nessun candidato con overlap sul titolo del fingerprint. "
-            "Se in lista vedi label drugs/weapons su canali CyberSec: "
-            "erano falsi positivi cybercrime — usa track list dopo purge.[/dim]"
+        ui.report_notes(
+            [
+                "Nessun candidato con overlap sul titolo del fingerprint. "
+                "Falsi positivi cybercrime: usa track list dopo purge."
+            ]
         )
     ui.report_end()

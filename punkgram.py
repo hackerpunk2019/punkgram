@@ -2,7 +2,7 @@
 """
 PunkGram — HackerPunk Telegram OSINT Toolkit
 ============================================
-Version : 0.5.0-test (cli-split · extra filters · PDF · CI)
+Version : 0.5.1-test (persistent client · atomic catalog · session zip)
 Author  : @hackerpunk2019 — PhD Curzi Fernando L.
 Lab     : HackerPunk Lab
 
@@ -106,7 +106,7 @@ def save_options():
 )
 @click.pass_context
 def cli(ctx):
-    """PunkGram v0.5.0-test — HackerPunk Telegram OSINT Toolkit.
+    """PunkGram v0.5.1-test — HackerPunk Telegram OSINT Toolkit.
 
     \b
     Avvio semplice:  python punkgram.py

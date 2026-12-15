@@ -6,7 +6,7 @@
 
 | | |
 |---|---|
-| **Version** | `v0.5.0-test` |
+| **Version** | `v0.5.1-test` |
 | **Author** | [@hackerpunk2019](https://github.com/hackerpunk2019) — PhD Curzi Fernando L. |
 | **Lab** | HackerPunk Lab |
 | **Blog** | [hackerpunk.it](https://hackerpunk.it) |
@@ -52,7 +52,7 @@ pip install -r requirements.txt
 # Flask + Waitress (local UI: python punkgram.py web)
 
 python punkgram.py config          # API_ID, API_HASH, PHONE
-python punkgram.py                 # menu → 9 System → 11 TEST (login check)
+python punkgram.py                 # menu → 7 System → 1 TEST (login check)
 ```
 
 Create an app at [my.telegram.org/apps](https://my.telegram.org/apps), then configure `.env`:
@@ -277,6 +277,7 @@ punkgram/
 | `v0.3.0-test` | Cybercrime discovery + channel fingerprints |
 | `v0.4.0-test` | CHAIN + watchlist hunt + structural pipeline menu |
 | `v0.4.1-test` | Guided investigations, case folders, HTML graph, Sherlock, report UX |
+| `v0.5.1-test` | Persistent menu client, atomic catalog seq, session ZIP, invite health |
 | `v0.5.0-test` | CLI split, Mentions/Recent/Contacts + msg Search, forward-chain, PDF/STIX, CI |
 | `v0.4.2-test` | FloodWait abort, linked→people, input gate, session reclaim, **web UI** |
 

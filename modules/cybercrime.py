@@ -335,9 +335,11 @@ def resolve_queries(
 
 
 def _chat_row(chat, *, pack: str, query: str, source: str) -> dict:
+    from modules.channel_geo import apply_geo_to_channel
+
     mega = bool(getattr(chat, "megagroup", False))
     mono = bool(getattr(chat, "monoforum", False))
-    return {
+    row = {
         "id": getattr(chat, "id", None),
         "title": getattr(chat, "title", None),
         "username": getattr(chat, "username", None),
@@ -357,6 +359,7 @@ def _chat_row(chat, *, pack: str, query: str, source: str) -> dict:
         "fake": bool(getattr(chat, "fake", False)),
         "verified": bool(getattr(chat, "verified", False)),
     }
+    return apply_geo_to_channel(row)
 
 
 # Tokens that SHOULD appear in title/username for a hit to count (per pack).
@@ -364,24 +367,31 @@ def _chat_row(chat, *, pack: str, query: str, source: str) -> dict:
 PACK_RELEVANCE: dict[str, list[str]] = {
     # --- cyber ---
     "ransomware": [
-        "ransomware", "ransom", "lockbit", "alphv", "cl0p", "clop",
+        "ransomware", "ransom", "lockbit", "alphv", "cl0p", "clop", "clopdata",
         "conti", "play ransom", "ransomhub", "leak blog", "data leak", "extortion",
-        "akira ransom", "royal ransom", "black basta",
-        "blackcat ransom", "blackcat leak", "black cat ransom",
+        "akira", "royal ransom", "black basta", "blackbasta", "bianlian",
+        "blackcat", "alphv", "medusa", "qilin", "rhysida", "8base", "cactus",
+        "ransom leak", "victim blog", "data leak site", "ransom note",
+        "lock bit", "lockbit3", "lockbit 3",
     ],
     "stealers": [
         "stealer", "stealers", "redline", "raccoon", "vidar", "lumma", "risepro",
         "aurora stealer", "meta stealer", "log market", "logs shop", "stealer log",
-        "raccoon stealer", "redline stealer",
+        "raccoon stealer", "redline stealer", "mars stealer", "rhadamanthys",
+        "stealc", "age stealer", "cryptbot", "logs market", "log shop",
+        "cookie stealer", "telegram stealer", "infostealer", "info stealer",
+        "steal logs", "logs sell", "logs dump",
     ],
     "access": [
         "initial access", "access broker", "iab", "rdp shop", "rdp access",
         "cpanel", "shell access", "ssh access", "vpn access", "vps access",
-        "rdp sell", "access market", "compromised access",
+        "rdp sell", "access market", "compromised access", "rdp shops",
     ],
     "carding": [
         "carding", "carder", "cvv", "fullz", "dumps", "bin check", "bins ",
         "credit card", "cc shop", "cvv shop", "dump shop", "card shop",
+        "ccv", "cvv2", "fullz shop", "bins shop", "checker bin", "cc dump",
+        "card market", "bank cc", "debit dump", "track1", "track2",
     ],
     "ddos": [
         "ddos", "stresser", "booter", "ip stresser", "layer7", "layer 7",
@@ -426,6 +436,10 @@ PACK_RELEVANCE: dict[str, list[str]] = {
         "passport", "fake id", "forged", "driving license", "fake visa",
         "document forgery", "id card", "counterfeit paper", "clone id",
         "fake dl", "id template", "passport scan", "fake papers",
+        "fake passport", "forged id", "fake documents", "docs shop",
+        "id forge", "scan passport", "dl template", "visa fake",
+        "eu passport", "us passport", "identity document", "psd passport",
+        "fake id card", "novelty id", "high quality id",
     ],
     "terrorism": [
         "terror", "terrorist", "jihad", "jihadist", "extremist", "extremism",
@@ -531,6 +545,11 @@ _GLOBAL_NOISE_ALWAYS = [
 
 _CYBER_PACKS = set(PACK_CATEGORIES.get("cyber", []))
 
+# Packs that over-filter on TG fuzzy hits — also accept long query tokens in title/@
+_RELAXED_QUERY_MATCH = frozenset(
+    {"ransomware", "stealers", "carding", "documents", "access", "malware"}
+)
+
 
 def _blob(ch: dict) -> str:
     return (
@@ -614,17 +633,24 @@ def is_relevant_hit(ch: dict, pack: str, query: str | None = None) -> bool:
 
     pack_must = list(PACK_RELEVANCE.get(pack) or [])
     q_toks = _query_tokens(query)
+    pack_flat = {x.replace(" ", "") for x in pack_must}
 
     # Pack with relevance lexicon: require at least one pack token.
-    # Query tokens alone must NOT keep hits (avoids deep-pivot FPs like "Power"/"Игра").
-    # Exception: long brand-like query tokens (≥6) that also appear in pack lexicon
-    # or match title when pack token already present — handled by pack_must first.
+    # Query tokens alone must NOT keep hits (avoids deep-pivot FPs like "Power"/"Игра"),
+    # except for packs that historically over-filter (relaxed long-query match).
     if pack_must:
         if any(_token_in_text(tok, text) for tok in pack_must):
             return True
         # Allow exact pack-brand queries even if listed only via query (e.g. custom overlap)
-        brand = [t for t in q_toks if len(t) >= 6 and t in {x.replace(" ", "") for x in pack_must}]
-        return any(_token_in_text(tok, text) for tok in brand)
+        brand = [t for t in q_toks if len(t) >= 6 and t in pack_flat]
+        if any(_token_in_text(tok, text) for tok in brand):
+            return True
+        # Relaxed: long query tokens (≥5) for packs that returned 0 after noise filter
+        if pack in _RELAXED_QUERY_MATCH:
+            long_q = [t for t in q_toks if len(t) >= 5]
+            if any(_token_in_text(tok, text) for tok in long_q):
+                return True
+        return False
 
     # custom / unknown pack → query tokens or accept
     if q_toks:
@@ -642,13 +668,12 @@ async def search_contacts(
     try:
         res = await client(SearchRequest(q=query[:100], limit=limit))
     except FloodWaitError as e:
-        console.print(
-            f"[yellow] FloodWait {e.seconds}s on contacts.Search('{query}') "
-            f"— skip[/yellow]"
+        ui.scan_log(
+            f"FloodWait {e.seconds}s on contacts.Search('{query}') — skip"
         )
         return []
     except Exception as e:
-        console.print(f"[red] contacts.Search error: {type(e).__name__}: {e}[/red]")
+        ui.err(f"contacts.Search error: {type(e).__name__}: {e}")
         return []
 
     hits = []
@@ -680,13 +705,12 @@ async def search_global(
             )
         )
     except FloodWaitError as e:
-        console.print(
-            f"[yellow] FloodWait {e.seconds}s on SearchGlobal('{query}') "
-            f"— skip[/yellow]"
+        ui.scan_log(
+            f"FloodWait {e.seconds}s on SearchGlobal('{query}') — skip"
         )
         return []
     except Exception as e:
-        console.print(f"[red] SearchGlobal error: {type(e).__name__}: {e}[/red]")
+        ui.err(f"SearchGlobal error: {type(e).__name__}: {e}")
         return []
 
     hits = []
@@ -770,13 +794,12 @@ async def discover_cybercrime(
 
     # Free path is always on. SearchPosts is optional Premium — probe at most once.
     sx.reset_search_posts_state()
-    console.print(
-        "[dim] API gratis: contacts.Search + SearchGlobal"
+    ui.scan_log(
+        "API gratis: contacts.Search + SearchGlobal"
         + (" + hashtag" if use_hashtag else "")
         + (" + web site:t.me" if use_web else "")
-        + (" · SearchPosts=auto (Premium se disponibile)" if use_posts else "")
+        + (" · SearchPosts=auto" if use_posts else "")
         + (" · DEEP=on" if deep else "")
-        + "[/dim]"
     )
 
     def _ingest(hits: list[dict], pname: str, q: str) -> tuple[int, int]:
@@ -854,8 +877,8 @@ async def discover_cybercrime(
         if use_web and not secondary:
             web_users = await sx.search_web_tme(q, limit=8)
             if web_users:
-                console.print(
-                    f"[dim]  web t.me candidates: {', '.join('@'+u for u in web_users[:6])}[/dim]"
+                ui.scan_log(
+                    f"web t.me: {', '.join('@'+u for u in web_users[:6])}"
                 )
                 whits = await sx.resolve_web_usernames(
                     client,
@@ -887,10 +910,9 @@ async def discover_cybercrime(
         kept, local_noise = _ingest(hits, pname, q)
         raw_total += len(hits)
         free_sources_hit += n_contacts + n_global + n_hash + n_web + n_probe
-        console.print(
-            f"[dim]  raw={len(hits)} (contacts={n_contacts} global={n_global} "
-            f"hash={n_hash} posts={n_posts} web={n_web} probe={n_probe})  "
-            f"kept={kept}  noise={local_noise}[/dim]"
+        ui.scan_log(
+            f"raw={len(hits)} (c={n_contacts} g={n_global} h={n_hash} "
+            f"p={n_posts} w={n_web} pr={n_probe}) kept={kept} noise={local_noise}"
         )
         entry = {
             "pack": pname,
@@ -940,8 +962,8 @@ async def discover_cybercrime(
             kept, local_noise = _ingest(dhits, scan_pack, f"dialog:{scan_pack}")
             raw_total += len(dhits)
             free_sources_hit += len(dhits)
-            console.print(
-                f"[dim]  dialogs raw={len(dhits)} kept={kept} noise={local_noise}[/dim]"
+            ui.scan_log(
+                f"dialogs raw={len(dhits)} kept={kept} noise={local_noise}"
             )
             report["queries_run"].append(
                 {
@@ -955,7 +977,7 @@ async def discover_cybercrime(
                 }
             )
         except Exception as e:
-            console.print(f"[yellow] dialogs.scan skip: {type(e).__name__}: {e}[/yellow]")
+            ui.scan_log(f"dialogs.scan skip: {type(e).__name__}: {e}")
 
     # --- Pass 3 (deep): pivot seeds from kept hits ---
     if deep and by_id:
@@ -969,8 +991,8 @@ async def discover_cybercrime(
             max_new=3,
             pack_tokens=list(PACK_RELEVANCE.get(str(pivot_pack)) or []),
         )
-        console.print(
-            f"[cyan][deep] pivot[/cyan] seeds={seeds[:6]}{'…' if len(seeds) > 6 else ''}"
+        ui.scan_log(
+            f"[deep] pivot seeds={seeds[:6]}{'…' if len(seeds) > 6 else ''}"
         )
         for seed in seeds:
             await _run_one(str(pivot_pack), seed, tag="deep-pivot")
@@ -1000,11 +1022,22 @@ async def discover_cybercrime(
             "matched_queries": len(ch.get("matched_queries") or []),
         }
     report["channels"] = channels
+    # Search hits often omit participants_count — fill for report table
+    missing_n = [c for c in channels if c.get("participants_count") is None]
+    if missing_n:
+        ui.scan_log(
+            f"Enrich iscritti≈ for {min(len(missing_n), 40)}/{len(missing_n)} channels…"
+        )
+        await sx.enrich_hits_about(client, missing_n[:40], max_enrich=40)
     report["notes"].append(
         "Ranking: enumerable megagroup > no_username > non-broadcast > hit count "
         "(monoforum / Messages demoted — GetParticipants unsupported)."
     )
     report["filtered_noise"] = noise
+    if not by_id and not deep:
+        report["notes"].append(
+            "0 canali dopo filtro — prova deep=True (menu 2 / --deep) per varianti + web + username probe."
+        )
     report["raw_hits_total"] = raw_total
     report["free_api_hits"] = free_sources_hit
     posts_st = sx.search_posts_status()
@@ -1059,12 +1092,16 @@ async def discover_cybercrime(
                     labels=labels,
                 )
                 await save_fingerprint(fp, source="cybercrime")
+                # Prefer authoritative full-channel count on the report row
+                if fp.get("participants_count") is not None:
+                    ch["participants_count"] = fp.get("participants_count")
                 report["fingerprinted"].append(
                     {
                         "id": fp.get("channel_id"),
                         "username": fp.get("username"),
                         "title": fp.get("title"),
                         "ok": True,
+                        "participants_count": fp.get("participants_count"),
                     }
                 )
             except Exception as e:
@@ -1083,32 +1120,41 @@ async def discover_cybercrime(
 
 def display_cybercrime(report: dict):
     ui.report_begin(i18n.t("rpt_cybercrime"), subtitle=str(report.get("pack") or ""), kind="cybercrime")
-    console.print(
-        Panel(
-            f"[bold cyan]Cybercrime discovery[/bold cyan]\n"
-            f"pack={report.get('pack')}  ·  queries={len(report.get('queries_run') or [])}  ·  "
-            f"channels=[bold]{len(report.get('channels') or [])}[/bold]  ·  "
-            f"noise_filtered={report.get('filtered_noise', 0)}  ·  "
-            f"fingerprinted={sum(1 for x in (report.get('fingerprinted') or []) if x.get('ok'))}",
-            border_style="magenta",
-        )
+    fps_ok = sum(1 for x in (report.get("fingerprinted") or []) if x.get("ok"))
+    ui.report_kv(
+        i18n.t("tbl_summary"),
+        [
+            ("pack", report.get("pack")),
+            ("queries", len(report.get("queries_run") or [])),
+            ("channels", len(report.get("channels") or [])),
+            ("noise_filtered", report.get("filtered_noise", 0)),
+            ("fingerprinted", fps_ok),
+        ],
     )
-    for n in report.get("notes") or []:
-        console.print(f"[yellow]• {n}[/yellow]")
+    ui.report_notes(report.get("notes"))
 
+    t = ui.report_table(i18n.t("tbl_cyber_channels"))
+    t.expand = True
+    t.add_column("#", style="dim", width=3, justify="right", no_wrap=True)
+    t.add_column(i18n.t("th_geo"), style="bold bright_green", width=4, justify="center", no_wrap=True)
+    t.add_column(i18n.t("th_members"), justify="right", style="bright_green", width=7, no_wrap=True)
+    t.add_column(i18n.t("th_username"), style="green", width=16, no_wrap=True, overflow="ellipsis")
+    t.add_column(i18n.t("th_title"), ratio=2, min_width=12, overflow="ellipsis", no_wrap=True)
+    t.add_column(i18n.t("th_type"), style="magenta", width=9, no_wrap=True)
+    t.add_column(i18n.t("th_mega"), justify="center", style="bold", width=4, no_wrap=True)
+    t.add_column(i18n.t("th_packs"), style="dim", width=10, no_wrap=True, overflow="ellipsis")
+    t.add_column(i18n.t("th_id"), style="dim cyan", width=12, no_wrap=True)
 
-    t = Table(title=i18n.t("tbl_cyber_channels"), box=box.ROUNDED)
-    t.add_column("#", style="dim", width=4, justify="right")
-    t.add_column(i18n.t("th_id"), style="cyan")
-    t.add_column(i18n.t("th_username"), style="green")
-    t.add_column(i18n.t("th_title"))
-    t.add_column(i18n.t("th_type"), style="magenta")
-    t.add_column(i18n.t("th_mega"), justify="center", style="bold")
-    t.add_column(i18n.t("th_packs"), style="dim")
-    t.add_column(i18n.t("th_apis"), style="dim")
-    t.add_column(i18n.t("th_hits"), justify="right")
-
-    for i, ch in enumerate((report.get("channels") or [])[:60], 1):
+    channels = sorted(
+        report.get("channels") or [],
+        key=lambda c: (
+            0 if c.get("enumerable") or (c.get("megagroup") and not c.get("monoforum")) else 1,
+            1 if c.get("monoforum") else 0,
+            -len(c.get("matched_queries") or []),
+            (c.get("title") or ""),
+        ),
+    )
+    for i, ch in enumerate(channels[:60], 1):
         if ch.get("monoforum"):
             kind = "monoforum"
         elif ch.get("broadcast"):
@@ -1117,40 +1163,68 @@ def display_cybercrime(report: dict):
             kind = "megagroup"
         else:
             kind = "channel"
-        apis = ",".join(
-            (s or "").replace("messages.", "").replace("contacts.", "").replace("channels.", "")[:12]
-            for s in (ch.get("sources") or [ch.get("source")])
-            if s
-        )[:24]
         mega_mark = (
             "✗"
             if ch.get("monoforum")
-            else ("★" if ch.get("enumerable") or (ch.get("megagroup") and not ch.get("monoforum")) else ("·" if not ch.get("username") else ""))
+            else (
+                "★"
+                if ch.get("enumerable") or (ch.get("megagroup") and not ch.get("monoforum"))
+                else ("·" if not ch.get("username") else "")
+            )
         )
+        uname = ch.get("username")
+        if uname:
+            href = f"https://t.me/{uname}"
+            uname_cell = f"[link={href}][underline]@{uname}[/underline][/link]"
+        else:
+            uname_cell = "[yellow]-[/yellow]"
+        from modules.channel_geo import apply_geo_to_channel, format_geo_cell
+
+        if not ch.get("geo"):
+            apply_geo_to_channel(ch)
+        n_mem = ch.get("participants_count")
+        mem_cell = f"[bright_green]{n_mem}[/bright_green]" if n_mem is not None else "[dim]?[/dim]"
         t.add_row(
             str(i),
-            str(ch.get("id")),
-            f"@{ch['username']}" if ch.get("username") else "[yellow]-[/yellow]",
-            (ch.get("title") or "-")[:36],
-            kind,
+            format_geo_cell(ch, compact=True),
+            mem_cell,
+            uname_cell,
+            (ch.get("title") or "-")[:40],
+            kind[:9],
             mega_mark,
-            ",".join(ch.get("matched_packs") or [])[:20],
-            apis or "-",
-            str(len(ch.get("matched_queries") or [])),
+            ",".join(ch.get("matched_packs") or [])[:10],
+            str(ch.get("id") or "-"),
         )
-    console.print(t)
+    if channels:
+        ui.report_print(t)
+        # Expand CC → full nationality for top hits (readable even if table is narrow)
+        from modules.channel_geo import apply_geo_to_channel, format_geo_label
+
+        geo_rows: list[tuple[str, object]] = []
+        for ch in channels[:15]:
+            if not ch.get("geo"):
+                apply_geo_to_channel(ch)
+            if ch.get("geo") in (None, "UNK"):
+                continue
+            tag = f"@{ch['username']}" if ch.get("username") else str(ch.get("id") or "?")
+            geo_rows.append((tag, format_geo_label(ch)))
+        if geo_rows:
+            ui.report_kv(i18n.t("th_geo_full"), geo_rows)
+    else:
+        ui.report_notes([i18n.t("cyber_no_channels")])
     apis = report.get("apis") or {}
     if apis:
-        console.print(
-            "[dim]APIs: "
-            + " · ".join(f"{k}={'on' if v else 'off'}" for k, v in apis.items())
-            + "[/dim]"
+        ui.report_kv(
+            "APIs",
+            [(str(k), "on" if v else "off") for k, v in apis.items()],
         )
 
     fps = [x for x in (report.get("fingerprinted") or []) if x.get("ok")]
     if fps:
-        console.print(
-            f"[green]✔ Fingerprint salvati: {len(fps)} "
-            f"(ri-trova con menu TRACK / python punkgram.py track resolve -i ID)[/green]"
+        ui.report_notes(
+            [
+                f"Fingerprint salvati: {len(fps)} "
+                "(ri-trova con menu TRACK / python punkgram.py track resolve -i ID)"
+            ]
         )
     ui.report_end()

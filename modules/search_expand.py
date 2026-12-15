@@ -52,15 +52,25 @@ def reset_search_posts_state() -> None:
 
 async def enrich_about(client: TelegramClient, chat: Channel) -> str:
     """Return channel about/bio text (best effort)."""
+    meta = await enrich_channel_meta(client, chat)
+    return str(meta.get("about") or "")
+
+
+async def enrich_channel_meta(client: TelegramClient, chat: Channel) -> dict:
+    """GetFullChannel → about + participants_count (best effort)."""
+    out = {"about": "", "participants_count": None}
     try:
         full = await client(GetFullChannelRequest(chat))
-        about = getattr(getattr(full, "full_chat", None), "about", None) or ""
-        return str(about)
+        fc = getattr(full, "full_chat", None)
+        out["about"] = str(getattr(fc, "about", None) or "")
+        out["participants_count"] = getattr(fc, "participants_count", None)
     except FloodWaitError as e:
-        console.print(f"[dim] FloodWait {e.seconds}s on GetFullChannel — skip about[/dim]")
-        return ""
+        console.print(
+            f"[dim] FloodWait {e.seconds}s on GetFullChannel — skip meta[/dim]"
+        )
     except Exception:
-        return ""
+        pass
+    return out
 
 
 async def enrich_hits_about(
@@ -69,27 +79,43 @@ async def enrich_hits_about(
     *,
     max_enrich: int = 25,
 ) -> list[dict]:
-    """Attach `about` field to hit dicts (mutates and returns list)."""
+    """Attach `about` + `participants_count` to hit dicts (mutates list)."""
     n = 0
     for h in hits:
         if n >= max_enrich:
             break
-        if h.get("about") is not None:
+        need_about = h.get("about") is None
+        need_count = h.get("participants_count") is None
+        if not need_about and not need_count:
             continue
         username = h.get("username")
-        if not username:
-            h["about"] = ""
+        cid = h.get("id")
+        if not username and not cid:
+            if need_about:
+                h["about"] = ""
             continue
         try:
-            ent = await client.get_entity(username)
+            ent = await client.get_entity(username or cid)
             if isinstance(ent, Channel):
-                h["about"] = await enrich_about(client, ent)
+                meta = await enrich_channel_meta(client, ent)
+                if need_about:
+                    h["about"] = meta.get("about") or ""
+                if need_count and meta.get("participants_count") is not None:
+                    h["participants_count"] = meta["participants_count"]
+                # Re-score geo after about is known
+                try:
+                    from modules.channel_geo import apply_geo_to_channel
+
+                    apply_geo_to_channel(h)
+                except Exception:
+                    pass
                 n += 1
                 await asyncio.sleep(0.2)
-            else:
+            elif need_about:
                 h["about"] = ""
         except Exception:
-            h["about"] = ""
+            if need_about:
+                h["about"] = ""
     return hits
 
 
