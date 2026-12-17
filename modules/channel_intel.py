@@ -265,6 +265,63 @@ async def _related_dialogs(client: TelegramClient, title: str, about: str) -> li
     return hits
 
 
+async def gather_admin_log(
+    client: TelegramClient,
+    entity,
+    *,
+    limit: int = 60,
+) -> dict:
+    """channels.GetAdminLog — admin actions (ban/title/photo/perm changes).
+
+    Requires admin rights on the channel; otherwise returns a clean error.
+    High value on groups the operator owns or was granted rights on.
+    """
+    from telethon.tl.functions.channels import GetAdminLogRequest
+
+    out: dict = {"available": False, "events": [], "actors": {}, "error": None}
+    try:
+        res = await client(
+            GetAdminLogRequest(
+                channel=entity,
+                q="",
+                max_id=0,
+                min_id=0,
+                limit=limit,
+                events_filter=None,
+                admins=None,
+            )
+        )
+    except Exception as e:
+        out["error"] = f"{type(e).__name__}: {e}"
+        return out
+
+    users = {u.id: u for u in getattr(res, "users", None) or []}
+    actors: Counter = Counter()
+    for ev in getattr(res, "events", None) or []:
+        action = type(getattr(ev, "action", None)).__name__.replace(
+            "ChannelAdminLogEventAction", ""
+        )
+        uid = getattr(ev, "user_id", None)
+        u = users.get(uid)
+        actor = (
+            f"@{u.username}" if u and getattr(u, "username", None)
+            else (f"{(u.first_name or '').strip()}".strip() if u else str(uid))
+        )
+        actors[actor or str(uid)] += 1
+        out["events"].append(
+            {
+                "id": getattr(ev, "id", None),
+                "date": getattr(ev, "date", None).isoformat() if getattr(ev, "date", None) else None,
+                "action": action,
+                "user_id": uid,
+                "actor": actor,
+            }
+        )
+    out["available"] = True
+    out["actors"] = dict(actors)
+    return out
+
+
 async def gather_channel_intel(
     client: TelegramClient,
     target: str,
@@ -272,6 +329,7 @@ async def gather_channel_intel(
     join_invite: bool = False,
     message_limit: int = 200,
     linked_member_limit: int = 200,
+    admin_log: bool = True,
 ) -> dict:
     """Collect advanced intel for restricted/broadcast channels."""
     entity = await resolve_entity(client, target, join_invite=join_invite)
@@ -361,6 +419,16 @@ async def gather_channel_intel(
         client, entity, limit=message_limit
     )
 
+    # Admin log (owned/joined groups where we hold rights) — best effort
+    if admin_log:
+        ui.progress("GetAdminLog (admin actions) — best effort…")
+        report["admin_log"] = await gather_admin_log(client, entity, limit=60)
+        if report["admin_log"].get("available") and report["admin_log"].get("events"):
+            report["notes"].append(
+                f"AdminLog accessibile → {len(report['admin_log']['events'])} eventi "
+                "(hai diritti admin su questo canale)."
+            )
+
     # Related dialogs in this session
     related = await _related_dialogs(client, entity.title or "", about)
     report["related_dialogs"] = [
@@ -418,20 +486,25 @@ def display_channel_intel(report: dict):
             else "member list may be available"
         )
 
+    ch_type = (
+        "broadcast"
+        if ch.get("broadcast")
+        else "megagroup"
+        if ch.get("megagroup")
+        else "channel/group"
+    )
     ui.report_kv(
         i18n.t("tbl_summary"),
         [
             ("Title", ch.get("title") or report.get("queried_target")),
             ("ID", ch.get("id")),
             ("Username", f"@{ch['username']}" if ch.get("username") else "-"),
-            ("Broadcast", ch.get("broadcast")),
-            ("Megagroup", ch.get("megagroup")),
+            ("Type", ch_type),
             ("Subscribers≈", ch.get("participants_count")),
             (i18n.t("th_geo_full"), _geo_kv(ch)),
-            ("can_view_participants", restr.get("can_view_participants")),
             ("members_hidden", restr.get("members_hidden")),
             ("Surface", surface),
-            ("About", (ch.get("about") or "-")[:500]),
+            ("About", (ch.get("about") or "")[:500] or None),
         ],
     )
     ui.report_notes(report.get("notes"))
@@ -493,14 +566,18 @@ def display_channel_intel(report: dict):
         ui.report_print(pt)
 
     mi = report.get("message_intel") or {}
-    ui.report_kv(
-        "Message intel",
-        [
-            ("messages_scanned", mi.get("messages_scanned", 0)),
-            ("post_authors", mi.get("post_authors") or {}),
-            ("senders", mi.get("senders") or {}),
-        ],
-    )
+    authors = mi.get("post_authors") or {}
+    senders = mi.get("senders") or {}
+    scanned = int(mi.get("messages_scanned") or 0)
+    if scanned or authors or senders:
+        ui.report_kv(
+            "Message intel",
+            [
+                ("messages_scanned", scanned or None),
+                ("post_authors", authors or None),
+                ("senders", senders or None),
+            ],
+        )
 
     samples = mi.get("sample_posts") or []
     if samples:
@@ -519,6 +596,31 @@ def display_channel_intel(report: dict):
                 (s.get("text") or "-").replace("\n", " ")[:70],
             )
         ui.report_print(st)
+
+    alog = report.get("admin_log") or {}
+    if alog.get("available") and (alog.get("events") or alog.get("actors")):
+        ui.report_kv(
+            i18n.t("tbl_admin_log"),
+            [
+                ("events", len(alog.get("events") or [])),
+                ("actors", alog.get("actors") or None),
+            ],
+        )
+        events = alog.get("events") or []
+        if events:
+            at = ui.report_table(i18n.t("tbl_admin_log_events"))
+            at.add_column("#", style="dim", justify="right", width=4)
+            at.add_column(i18n.t("th_date"), width=20)
+            at.add_column(i18n.t("th_action") if i18n.t("th_action") != "th_action" else "Action", style="magenta")
+            at.add_column("actor", style="green")
+            for i, ev in enumerate(events[:20], 1):
+                at.add_row(
+                    str(i),
+                    str(ev.get("date") or "-")[:19],
+                    str(ev.get("action") or "-"),
+                    str(ev.get("actor") or ev.get("user_id") or "-")[:28],
+                )
+            ui.report_print(at)
 
     related = report.get("related_dialogs") or []
     if related:
@@ -543,5 +645,4 @@ def display_channel_intel(report: dict):
             )
         ui.report_print(rt)
 
-    ui.report_notes([i18n.t("open_graph_hint")])
     ui.report_end()

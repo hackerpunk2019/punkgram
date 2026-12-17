@@ -2,7 +2,7 @@
 """
 PunkGram — HackerPunk Telegram OSINT Toolkit
 ============================================
-Version : 0.5.1-test (persistent client · atomic catalog · session zip)
+Version : 0.5.2-test (session-only artifacts · deep identity · S+M+H+advanced)
 Author  : @hackerpunk2019 — PhD Curzi Fernando L.
 Lab     : HackerPunk Lab
 
@@ -106,7 +106,7 @@ def save_options():
 )
 @click.pass_context
 def cli(ctx):
-    """PunkGram v0.5.1-test — HackerPunk Telegram OSINT Toolkit.
+    """PunkGram v0.5.2-test — HackerPunk Telegram OSINT Toolkit.
 
     \b
     Avvio semplice:  python punkgram.py
@@ -407,7 +407,11 @@ def messages(target, join_invite, limit, keyword, since, until, preview, output,
     show_default=True,
     help="Max file media da scaricare (non n. messaggi)",
 )
-@click.option("--output-dir", default="output/media", show_default=True)
+@click.option(
+    "--output-dir",
+    default=None,
+    help="Cartella download (default: media/ della sessione attiva)",
+)
 @click.option("--no-exif", is_flag=True, default=False, help="Salta analisi EXIF/GPS")
 @click.option(
     "--max-mb",
@@ -473,7 +477,7 @@ def media(
 @click.option(
     "--out-dir",
     default=None,
-    help="Cartella dossier (default: output/cases/chain_<stamp>/)",
+    help="Cartella dossier (default: sessione attiva / runs/chain_…)",
 )
 def chain_cmd(
     pack,
@@ -754,10 +758,10 @@ def cybercrime(
 @cli.command("pivot")
 @click.option(
     "--tool",
-    default="sherlock",
+    default="all",
     show_default=True,
-    type=click.Choice(["sherlock"], case_sensitive=False),
-    help="External pivot tool (Sherlock default; extensible)",
+    type=click.Choice(["all", "sherlock"], case_sensitive=False),
+    help="all = Sherlock+Maigret+Holehe (default); sherlock = Sherlock only",
 )
 @click.option(
     "--source",
@@ -814,7 +818,7 @@ def pivot_cmd(
     force_save,
     no_save,
 ):
-    """[15] Pivot username → Sherlock (cross-platform enumeration)."""
+    """[15] Pivot username → Sherlock + Maigret + Holehe (cross-platform)."""
     asyncio.run(
         _run_pivot(
             tool=tool,

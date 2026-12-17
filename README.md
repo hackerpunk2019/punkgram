@@ -6,7 +6,7 @@
 
 | | |
 |---|---|
-| **Version** | `v0.5.1-test` |
+| **Version** | `v0.5.2-test` |
 | **Author** | [@hackerpunk2019](https://github.com/hackerpunk2019) — PhD Curzi Fernando L. |
 | **Lab** | HackerPunk Lab |
 | **Blog** | [hackerpunk.it](https://hackerpunk.it) |
@@ -27,12 +27,13 @@ It logs in with **your** Telegram account (Telethon) and runs **locally**.
 1. **Resolve** the target (`@user`, `t.me/…`, invite `t.me/+…`, dialog title, or numeric id).
 2. **Collect** with modules (profile, members if visible, intel, people-hunt, messages/media…).
 3. **Aggregate** people by `user_id` with **confidence** and **sources**.
-4. **Save** under `output/cases/…` → `dossier.md` + HTML graph + JSON.
-5. **Follow** HIGH / confirmed users → watchlist → hunt / Sherlock pivot.
+4. **Save** under `output/session/<id>/` (active investigation session) → `reports/`, `media/`, `photos/`, `stories/`, `pivot/`, `dossier.md` + HTML graph + JSON. Guided runs also create `runs/<target>_<stamp>/`.
+5. **Follow** HIGH / confirmed users → watchlist → hunt / Sherlock+Maigret+Holehe pivot (+ advanced OSINT footprint).
 
 **Input gate:** bad target/pack → error, **no** Telegram search starts.  
 **FloodWait:** no silent sleep loops — skip the step and continue.  
-**Sessions:** after each run, temporary clones are deleted; only the login `.session` remains.
+**Investigation sessions:** menu **4** — create/open/export; all artifacts stay under `output/session/` (no loose `output/media` trees).  
+**Telegram login sessions:** after each run, temporary Telethon clones are deleted; only the login `.session` remains.
 
 Full guide (reports, confidence, CLI flags): **[`docs/USAGE.md`](docs/USAGE.md)**.
 
@@ -80,21 +81,21 @@ LANGUAGE=en
 | **1** Known target | You already have a channel/group/user → full case |
 | **2** Discover | No seed → keyword pack (fraud, hacktivism…) → chain |
 | **3** Monitor | Watch operators — **1** list · **2** save · **3** find again · **4** deep hunt |
-| **4** My cases | Reopen dossiers / graphs |
-| **5** Advanced | One module at a time |
+| **4** Sessions | Create / open / export investigation sessions under `output/session/` |
+| **5** Advanced | Raw modules — profile, hunt, pivot, bulk/live/phone (**12–14**) |
 | **6** Guides | In-tool playbooks (“where do I start?”) |
-| **9** System | test, config, language, session cleanup |
+| **7** System | test, config, language, session cleanup |
 
-**Typical flow:** `1` → enter `@channel` or invite → follow prompts → open `output/cases/…/dossier.md` and `*_graph.html`.
+**Typical flow:** `1` → enter `@channel` or invite → optional message keyword → follow prompts → open `output/session/…/runs/…/dossier.md` and accordion/graph HTML.
 
-Press Enter at the menu for **1 Known target**. Cases land in `output/cases/<slug>_<timestamp>/` (`manifest.json`, JSON, `dossier.md`, `*_graph.html`). On start of 1/2/3 a playbook is shown; catalog: menu **6** or `python punkgram.py guides`.
+Press Enter at the menu for **1 Known target**. Artifacts land in the **active session** (`reports/`, `media/` including profile avatar, JSON, `dossier.md`). On start of 1/2/3 a playbook is shown; catalog: menu **6** or `python punkgram.py guides`.
 
 ### Quick path
 
 1. (Optional) menu **6 Guides** if you are unsure where to start.
 2. `python punkgram.py` → **1 Known target** (or **2 Discover** with no seed).
 3. Enter `@` / invite `t.me/+…` / title / id.
-4. Open **`dossier.md`** and **`*_graph.html`** in `output/cases/…`.
+4. Open **`dossier.md`** / accordion HTML under `output/session/…`.
 5. Add only **HIGH** (or confirmed membership) users to the **watchlist**, then **3 Monitor**.
 
 ---
@@ -277,6 +278,7 @@ punkgram/
 | `v0.3.0-test` | Cybercrime discovery + channel fingerprints |
 | `v0.4.0-test` | CHAIN + watchlist hunt + structural pipeline menu |
 | `v0.4.1-test` | Guided investigations, case folders, HTML graph, Sherlock, report UX |
+| `v0.5.2-test` | Session-only artifacts, deep identity/stories, soft pivot, live/bulk/phone OSINT |
 | `v0.5.1-test` | Persistent menu client, atomic catalog seq, session ZIP, invite health |
 | `v0.5.0-test` | CLI split, Mentions/Recent/Contacts + msg Search, forward-chain, PDF/STIX, CI |
 | `v0.4.2-test` | FloodWait abort, linked→people, input gate, session reclaim, **web UI** |

@@ -110,16 +110,20 @@ def source_label(src: str) -> str:
 
 
 def print_howto(kind: str) -> None:
-    """Print a 'how to read this report' panel before tables."""
-    title = i18n.t("howto_report_title")
-    body = i18n.t(f"howto_{kind}")
+    """Didactic 'how to read' panel — only when PUNKGRAM_VERBOSE=1.
+
+    Investigation reports stay data-first; verbose re-enables the old guides.
+    """
+    if not ui.is_verbose():
+        return
     next_step = i18n.t(f"howto_{kind}_next")
-    text = f"[bold]{body}[/bold]\n\n[cyan]→ {next_step}[/cyan]"
-    ui.console.print(Panel(text, title=title, border_style="bright_blue", padding=(1, 2)))
+    if next_step == f"howto_{kind}_next":
+        return
+    ui.tip(f"→ {next_step}")
 
 
 def print_legend_people() -> None:
-    """Legend for people-hunt columns / confidence."""
+    """Legend for people-hunt columns / confidence (fold-aware)."""
     lines = [
         f"[green]✔[/green] {i18n.t('memb_confirmed')}  ·  "
         f"[yellow]?[/yellow] {i18n.t('memb_unconfirmed')}  ·  "
@@ -129,7 +133,7 @@ def print_legend_people() -> None:
         f"[bold]{i18n.t('conf_low')}[/bold] = {i18n.t('conf_low_hint')}",
         i18n.t("legend_sources_hint"),
     ]
-    ui.console.print(
+    ui.report_print(
         Panel("\n".join(lines), title=i18n.t("legend_title"), border_style="dim", padding=(0, 1))
     )
 
@@ -157,7 +161,7 @@ def summarize_people(people: list[dict]) -> dict:
 
 def print_people_summary(people: list[dict]) -> None:
     s = summarize_people(people)
-    ui.console.print(
+    ui.report_print(
         Panel(
             i18n.t(
                 "people_summary",

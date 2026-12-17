@@ -202,6 +202,7 @@ async def investigate_known_target(
     join_invite: bool = False,
     message_limit: int = 60,
     media_files: int = 4,
+    keyword: str | None = None,
     run_pivot: bool | None = None,
 ) -> dict:
     """Procedural investigation on a known seed. Returns case manifest dict."""
@@ -214,7 +215,8 @@ async def investigate_known_target(
     from modules.people_hunt import display_people_hunt, gather_people_hunt
     from modules.profile import display_profile, lookup_target
     from modules.watchlist import watchlist_from_person
-    from client import resolve_entity
+    from client import resolve_entity, username_flood_remaining
+    from telethon.errors import FloodWaitError
 
     created = datetime.utcnow().isoformat() + "Z"
     case_dir = new_case_dir(target, kind="target")
@@ -228,23 +230,43 @@ async def investigate_known_target(
     ph_report: dict = {}
 
     ui.section(i18n.t("inv_known_title"), i18n.t("inv_known_sub"))
-    ui.console.print(
-        Panel(
-            f"[bold]{i18n.t('inv_doing')}[/bold]\n{i18n.t('inv_known_doing')}\n\n"
-            f"[cyan]→ {i18n.t('inv_known_next_intro')}[/cyan]",
-            title=i18n.t("howto_report_title"),
-            border_style="bright_blue",
-        )
-    )
     ui.case_begin(target=target, case_dir=str(case_dir), label=i18n.t("case_ctx_label"))
 
+    def _abort_case(reason: str, *, surface: str = "unresolved") -> dict:
+        notes.append(reason)
+        ui.err(reason)
+        rem = username_flood_remaining()
+        if rem > 0:
+            ui.tip(
+                i18n.t(
+                    "inv_abort_flood_tip",
+                    minutes=max(1, rem // 60),
+                    seconds=rem,
+                )
+            )
+        else:
+            ui.tip(i18n.t("inv_abort_resolve_tip"))
+        manifest = _build_manifest(
+            target, "target", created, surface, steps, notes, artifacts, people, members
+        )
+        write_manifest(case_dir, manifest)
+        ui.warn(i18n.t("inv_case_aborted", path=str(case_dir)))
+        ui.case_set_artifacts(artifacts)
+        ui.case_end(summary=i18n.t("inv_case_aborted", path=str(case_dir)))
+        return manifest
+
     # 1) Profile
-    ui.scan_begin(f"[1/6] {i18n.t('inv_step_profile')}")
+    ui.scan_begin(f"[1/7] {i18n.t('inv_step_profile')}")
     try:
         profile = await lookup_target(client, target, join_invite=join_invite)
+    except FloodWaitError as e:
+        notes.append(f"profile: FloodWaitError({getattr(e, 'seconds', '?')}s)")
+        ui.err(notes[-1])
+        profile = {}
     except Exception as e:
         notes.append(f"profile: {type(e).__name__}: {e}")
         ui.err(notes[-1])
+        profile = {}
     ui.scan_end()
     if profile:
         display_profile(profile)
@@ -257,40 +279,62 @@ async def investigate_known_target(
         except Exception:
             pass
 
+    # No seed resolved → stop (avoid FloodWait storms + empty REPORT spam)
+    if not profile:
+        rem = username_flood_remaining()
+        if rem > 0:
+            return _abort_case(
+                i18n.t(
+                    "inv_abort_flood",
+                    target=target,
+                    seconds=rem,
+                    minutes=max(1, rem // 60),
+                ),
+                surface="floodwait",
+            )
+        return _abort_case(
+            i18n.t("inv_abort_no_seed", target=target),
+            surface="unresolved",
+        )
+
     et = (profile.get("entity_type") or "").lower()
     is_user = et in ("user", "bot")
     # Detect channel surface from profile / entity
     broadcast = False
     megagroup = False
     if not is_user and profile:
-        # lightweight classify via resolve
-        try:
-            ent = await resolve_entity(client, target, join_invite=False)
-            broadcast = bool(getattr(ent, "broadcast", False))
-            megagroup = bool(getattr(ent, "megagroup", False))
-        except Exception:
-            broadcast = et == "channel"
+        # Prefer profile fields; resolve only if needed (uses cooldown / dialog)
+        broadcast = et == "channel" or bool(profile.get("broadcast"))
+        megagroup = "mega" in et or bool(profile.get("megagroup"))
+        if not broadcast and not megagroup:
+            try:
+                ent = await resolve_entity(client, target, join_invite=False)
+                broadcast = bool(getattr(ent, "broadcast", False))
+                megagroup = bool(getattr(ent, "megagroup", False))
+            except FloodWaitError:
+                broadcast = et == "channel"
+            except Exception:
+                broadcast = et == "channel"
 
     surface = "user" if is_user else ("megagroup" if megagroup else ("broadcast" if broadcast else "group"))
     ui.ok(i18n.t("inv_surface", surface=surface))
 
-    # USER path
+    # USER path — profile + geo + optional common-chats pivot seeds
     if is_user:
         uid = profile.get("id")
         uname = profile.get("username")
-        if uname and uname not in ("None", "-", ""):
-            people = [
-                {
-                    "id": uid,
-                    "username": uname if uname != "None" else None,
-                    "first_name": profile.get("first_name"),
-                    "last_name": profile.get("last_name"),
-                    "role": "bot" if profile.get("is_bot") else "user",
-                    "is_bot": profile.get("is_bot"),
-                    "membership": "confirmed",
-                    "sources": ["profile"],
-                }
-            ]
+        person = {
+            "id": uid,
+            "username": uname if uname not in (None, "None", "-", "") else None,
+            "first_name": profile.get("first_name"),
+            "last_name": profile.get("last_name"),
+            "about": profile.get("bio"),
+            "role": "bot" if profile.get("is_bot") else "user",
+            "is_bot": profile.get("is_bot"),
+            "membership": "confirmed",
+            "sources": ["profile"],
+        }
+        people = [person]
         if people and not people[0].get("is_bot"):
             try:
                 await watchlist_from_person(
@@ -299,24 +343,67 @@ async def investigate_known_target(
                 steps.append("watchlist")
             except Exception as e:
                 notes.append(f"watchlist: {e}")
-        # optional messages N/A for user card
+
+        # Geo / GPS (profile photo EXIF + nationality≈)
+        try:
+            from modules.geo_intel import build_geo_intel, display_geo_intel
+
+            geo_rep = build_geo_intel(
+                target=target, profile=profile, people=people, members=[]
+            )
+            try:
+                from modules.geo_intel import enrich_geo_with_nearby
+
+                await enrich_geo_with_nearby(client, geo_rep)
+            except Exception as e:
+                notes.append(f"geo_nearby: {type(e).__name__}: {e}")
+            display_geo_intel(geo_rep)
+            gpath = case_dir / "07_geo_intel.json"
+            gpath.write_text(json.dumps(geo_rep, indent=2, ensure_ascii=False, default=str))
+            artifacts["geo_intel"] = str(gpath)
+            steps.append("geo_intel")
+        except Exception as e:
+            notes.append(f"geo_intel: {type(e).__name__}: {e}")
+
+        # Phone OSINT when the number is visible (privacy allowed it)
+        phone = profile.get("phone")
+        if phone and phone not in ("hidden", "-", "", "None"):
+            try:
+                from modules.phone_osint import display_phone_osint, gather_phone_osint
+
+                ph_osint = await gather_phone_osint(client, phone, use_import=False)
+                display_phone_osint(ph_osint)
+                pop = case_dir / "09_phone_osint.json"
+                pop.write_text(json.dumps(ph_osint, indent=2, ensure_ascii=False, default=str))
+                artifacts["phone_osint"] = str(pop)
+                steps.append("phone_osint")
+            except Exception as e:
+                notes.append(f"phone_osint: {type(e).__name__}: {e}")
+
+        # Common chats → light channel intel on top seeds (optional)
+        commons = list(profile.get("common_chats") or [])
+        if commons and ui.prompt_yes_no(i18n.t("inv_offer_common_chats"), default=True):
+            await _investigate_common_chats(
+                client, case_dir, artifacts, notes, steps, commons, limit=3
+            )
+
         _finalize_graph_people(case_dir, artifacts, target, profile, people, ph_report)
-        if run_pivot is None:
-            run_pivot = ui.prompt_yes_no(i18n.t("inv_offer_pivot"), default=False)
-        if run_pivot and people:
-            await _maybe_pivot(case_dir, artifacts, people, limit=3)
+        if await _offer_and_run_pivot(
+            case_dir, artifacts, people, run_pivot=run_pivot, limit=3
+        ):
             steps.append("pivot")
         manifest = _build_manifest(
             target, "target", created, surface, steps, notes, artifacts, people, members
         )
         write_manifest(case_dir, manifest)
         ui.ok(i18n.t("inv_case_saved", path=str(case_dir)))
+        ui.case_set_artifacts(artifacts)
         ui.case_end(summary=i18n.t("inv_case_saved", path=str(case_dir)))
         return manifest
 
-    # MEGAGROUP → members
+    # MEGAGROUP → members (still run intel+people after)
     if megagroup or (not broadcast and not is_user):
-        ui.scan_begin(f"[2/6] {i18n.t('inv_step_members')}")
+        ui.scan_begin(f"[2/7] {i18n.t('inv_step_members')}")
         try:
             members = await scrape_members(
                 client, target, max_members=200, join_invite=join_invite
@@ -326,6 +413,12 @@ async def investigate_known_target(
             ui.err(notes[-1])
         ui.scan_end()
         if members:
+            try:
+                from modules.geo_intel import enrich_people_geo
+
+                enrich_people_geo(members)
+            except Exception:
+                pass
             display_members(target, members, preview=30)
             m_path = case_dir / "02_members.json"
             m_path.write_text(json.dumps(members, indent=2, ensure_ascii=False, default=str))
@@ -353,79 +446,110 @@ async def investigate_known_target(
                         }
                     )
             steps.append("watchlist")
-        else:
-            # empty / failed member scrape → intel + people-hunt path
-            broadcast = True
 
-    # BROADCAST / hidden → intel + people-hunt
-    if broadcast or not members:
-        ui.scan_begin(f"[3/6] {i18n.t('inv_step_intel')}")
-        intel = None
-        try:
-            intel = await gather_channel_intel(
-                client,
-                target,
-                join_invite=join_invite,
-                message_limit=message_limit,
-                linked_member_limit=100,
+    # ALWAYS for channels/groups: intel + people-hunt (even if members OK)
+    ui.scan_begin(f"[3/7] {i18n.t('inv_step_intel')}")
+    intel = None
+    try:
+        intel = await gather_channel_intel(
+            client,
+            target,
+            join_invite=join_invite,
+            message_limit=message_limit,
+            linked_member_limit=100,
+        )
+    except Exception as e:
+        notes.append(f"intel: {type(e).__name__}: {e}")
+    ui.scan_end()
+    if intel:
+        display_channel_intel(intel)
+        i_path = case_dir / "03_channel_intel.json"
+        i_path.write_text(json.dumps(intel, indent=2, ensure_ascii=False, default=str))
+        artifacts["channel_intel"] = str(i_path)
+        steps.append("channel_intel")
+        g = maybe_export_graph(intel, i_path)
+        if g:
+            artifacts["graph_intel"] = str(g)
+        # Follow linked discussion with a second people-hunt seed (optional light)
+        linked = intel.get("linked_discussion") or {}
+        linked_id = linked.get("id")
+        linked_un = linked.get("username")
+        if linked_id or linked_un:
+            notes.append(
+                f"linked_discussion: id={linked_id} @{linked_un or '-'} "
+                f"members_recovered={len(linked.get('members') or [])}"
             )
-        except Exception as e:
-            notes.append(f"intel: {type(e).__name__}: {e}")
-        ui.scan_end()
-        if intel:
-            display_channel_intel(intel)
-            i_path = case_dir / "03_channel_intel.json"
-            i_path.write_text(json.dumps(intel, indent=2, ensure_ascii=False, default=str))
-            artifacts["channel_intel"] = str(i_path)
-            steps.append("channel_intel")
-            g = maybe_export_graph(intel, i_path)
-            if g:
-                artifacts["graph_intel"] = str(g)
-                ui.announce_graph(g)
 
-        ui.scan_begin(f"[4/6] {i18n.t('inv_step_people')}")
+    # Alphabet only on megagroup (broadcast GetParticipants alphabet = FloodWait bait)
+    use_alphabet = bool(megagroup and not broadcast)
+    ui.scan_begin(f"[4/7] {i18n.t('inv_step_people')}")
+    try:
+        ph_report = await gather_people_hunt(
+            client,
+            target,
+            join_invite=join_invite,
+            message_limit=message_limit,
+            alphabet=use_alphabet,
+            enrich=True,
+            advanced=True,
+        )
+    except Exception as e:
+        notes.append(f"people-hunt: {type(e).__name__}: {e}")
+        ph_report = {}
+    ui.scan_end()
+    if ph_report:
+        display_people_hunt(ph_report)
+        hunted = list(ph_report.get("people") or [])
+        # Merge with staff already collected from members
+        by_id = {p.get("id"): dict(p) for p in people if p.get("id") is not None}
+        for p in hunted:
+            pid = p.get("id")
+            if pid is None:
+                continue
+            if pid in by_id:
+                srcs = list(by_id[pid].get("sources") or [])
+                for s in p.get("sources") or []:
+                    if s not in srcs:
+                        srcs.append(s)
+                by_id[pid].update({k: v for k, v in p.items() if v not in (None, "", [])})
+                by_id[pid]["sources"] = srcs
+            else:
+                by_id[pid] = dict(p)
+        people = list(by_id.values())
+        ph_path = case_dir / "04_people_hunt.json"
+        ph_path.write_text(json.dumps(ph_report, indent=2, ensure_ascii=False, default=str))
+        artifacts["people_hunt"] = str(ph_path)
+        steps.append("people_hunt")
         try:
-            ph_report = await gather_people_hunt(
-                client,
-                target,
-                join_invite=join_invite,
-                message_limit=message_limit,
-                alphabet=False,
-                enrich=True,
-                advanced=True,
+            from modules.people_hunt.engine import export_forwards_edgelist_csv
+
+            edge_path = export_forwards_edgelist_csv(
+                ph_report, case_dir / "04_forwards_edgelist.csv"
             )
+            if edge_path:
+                artifacts["forwards_edgelist"] = edge_path
         except Exception as e:
-            notes.append(f"people-hunt: {type(e).__name__}: {e}")
-            ph_report = {}
-        ui.scan_end()
-        if ph_report:
-            display_people_hunt(ph_report)
-            people = list(ph_report.get("people") or [])
-            ph_path = case_dir / "04_people_hunt.json"
-            ph_path.write_text(json.dumps(ph_report, indent=2, ensure_ascii=False, default=str))
-            artifacts["people_hunt"] = str(ph_path)
-            steps.append("people_hunt")
-            g = maybe_export_graph(ph_report, ph_path)
-            if g:
-                artifacts["graph"] = str(g)
-                ui.announce_graph(g)
-            for p in people:
-                if p.get("is_bot"):
-                    continue
-                if confidence_of(p) == "high" or p.get("membership") == "confirmed" or p.get("role") in (
-                    "creator",
-                    "admin",
-                ):
-                    try:
-                        await watchlist_from_person(
-                            p,
-                            context_target=target,
-                            source="people-hunt",
-                            why=f"investigation {target}",
-                        )
-                    except Exception:
-                        pass
-            steps.append("watchlist")
+            notes.append(f"forwards_edgelist: {type(e).__name__}: {e}")
+        g = maybe_export_graph(ph_report, ph_path)
+        if g:
+            artifacts["graph"] = str(g)
+        for p in people:
+            if p.get("is_bot"):
+                continue
+            if confidence_of(p) == "high" or p.get("membership") == "confirmed" or p.get("role") in (
+                "creator",
+                "admin",
+            ):
+                try:
+                    await watchlist_from_person(
+                        p,
+                        context_target=target,
+                        source="people-hunt",
+                        why=f"investigation {target}",
+                    )
+                except Exception:
+                    pass
+        steps.append("watchlist")
 
     # Graph from people aggregated so far (megagroup staff / people-hunt)
     if people and not artifacts.get("graph"):
@@ -455,20 +579,29 @@ async def investigate_known_target(
             g = maybe_export_graph(fake, ph_path)
             if g:
                 artifacts["graph"] = str(g)
-                ui.announce_graph(g)
         except Exception as e:
             notes.append(f"graph: {type(e).__name__}: {e}")
 
-    # Messages + media (short)
-    ui.scan_begin(f"[5/6] {i18n.t('inv_step_content')}")
+    # Messages + media (short) — optional keyword filter (same as ADVANCED → MESSAGES)
+    if keyword is None:
+        keyword = ui.prompt_str(
+            i18n.t("inv_msg_keyword"),
+            default="",
+            empty_hint=ui.guide(i18n.t("empty_none")),
+        ) or None
+    ui.scan_begin(f"[5/7] {i18n.t('inv_step_content')}")
     msgs: list = []
     media_res: list = []
     try:
         msgs = await scrape_messages(
-            client, target, limit=min(40, message_limit), join_invite=join_invite
+            client,
+            target,
+            keyword=keyword,
+            limit=min(40, message_limit),
+            join_invite=join_invite,
         )
         entity = await resolve_entity(client, target, join_invite=False)
-        media_dir = case_dir / "media"
+        media_dir = inv_session.ensure_layout(case_dir) / "media"
         media_dir.mkdir(exist_ok=True)
         media_res = await download_media_from_messages(
             client,
@@ -484,12 +617,35 @@ async def investigate_known_target(
     except Exception as e:
         notes.append(f"content: {type(e).__name__}: {e}")
     ui.scan_end()
+    # Always surface profile avatar inside the media report when present
+    avatar = (profile or {}).get("profile_photo_media") or (profile or {}).get("profile_photo")
+    if avatar and avatar not in ("-", "", None):
+        from pathlib import Path as _P
+
+        ap = _P(str(avatar))
+        if ap.exists():
+            media_res = [
+                {
+                    "message_id": None,
+                    "date": None,
+                    "path": str(ap),
+                    "size": ap.stat().st_size if ap.is_file() else None,
+                    "label": "Profile photo",
+                    "kind": "profile_photo",
+                    "scraped_at": created,
+                    "exif_analysis": (profile or {}).get("profile_photo_exif"),
+                }
+            ] + list(media_res or [])
     if msgs:
         display_messages(target, msgs, preview=8)
         msg_path = case_dir / "05_messages.json"
-        msg_path.write_text(
-            json.dumps(serializable_messages(msgs), indent=2, ensure_ascii=False, default=str)
-        )
+        payload = {
+            "target": target,
+            "keyword": keyword,
+            "count": len(msgs),
+            "messages": serializable_messages(msgs),
+        }
+        msg_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False, default=str))
         artifacts["messages"] = str(msg_path)
         steps.append("messages")
     if media_res:
@@ -500,7 +656,7 @@ async def investigate_known_target(
         steps.append("media")
 
     # Track fingerprint
-    ui.scan_begin(f"[6/6] {i18n.t('inv_step_track')}")
+    ui.scan_begin(f"[6/7] {i18n.t('inv_step_track')}")
     fp = None
     try:
         fp = await build_fingerprint(
@@ -516,6 +672,41 @@ async def investigate_known_target(
         fp_path.write_text(json.dumps(fp, indent=2, ensure_ascii=False, default=str))
         artifacts["track"] = str(fp_path)
         steps.append("track")
+
+    # Geo / GPS / content-IP aggregate (after content so EXIF + pins + text IPs exist)
+    ui.scan_begin(f"[7/7] {i18n.t('inv_step_geo')}")
+    try:
+        from modules.geo_intel import build_geo_intel, display_geo_intel
+
+        ch_for_geo = (intel or {}).get("channel") if intel else None
+        geo_rep = build_geo_intel(
+            target=target,
+            profile=profile,
+            channel=ch_for_geo,
+            people=people,
+            members=members,
+            messages=msgs,
+            media_results=media_res,
+        )
+        try:
+            from modules.geo_intel import enrich_geo_with_nearby
+
+            await enrich_geo_with_nearby(client, geo_rep)
+        except Exception as e:
+            notes.append(f"geo_nearby: {type(e).__name__}: {e}")
+        display_geo_intel(geo_rep)
+        gpath = case_dir / "07_geo_intel.json"
+        gpath.write_text(json.dumps(geo_rep, indent=2, ensure_ascii=False, default=str))
+        artifacts["geo_intel"] = str(gpath)
+        steps.append("geo_intel")
+        # rewrite members JSON with geo_* if enriched
+        if members and artifacts.get("members"):
+            Path(artifacts["members"]).write_text(
+                json.dumps(members, indent=2, ensure_ascii=False, default=str)
+            )
+    except Exception as e:
+        notes.append(f"geo_intel: {type(e).__name__}: {e}")
+    ui.scan_end()
 
     # Dossier-ish summary md
     counts = summarize_people(people)
@@ -562,10 +753,9 @@ async def investigate_known_target(
     except Exception as e:
         notes.append(f"pdf_export: {type(e).__name__}: {e}")
 
-    if run_pivot is None:
-        run_pivot = ui.prompt_yes_no(i18n.t("inv_offer_pivot"), default=False)
-    if run_pivot:
-        await _maybe_pivot(case_dir, artifacts, people, limit=3)
+    if await _offer_and_run_pivot(
+        case_dir, artifacts, people, run_pivot=run_pivot, limit=3
+    ):
         steps.append("pivot")
 
     manifest = _build_manifest(
@@ -573,10 +763,92 @@ async def investigate_known_target(
     )
     write_manifest(case_dir, manifest)
     ui.ok(i18n.t("inv_case_saved", path=str(case_dir)))
-    if artifacts.get("graph"):
-        ui.announce_graph(artifacts["graph"])
+    ui.case_set_artifacts(artifacts)
     ui.case_end(summary=i18n.t("inv_case_saved", path=str(case_dir)))
     return manifest
+
+
+async def _investigate_common_chats(
+    client,
+    case_dir: Path,
+    artifacts: dict,
+    notes: list,
+    steps: list,
+    commons: list[dict],
+    *,
+    limit: int = 3,
+) -> None:
+    """Light follow-up on a user's common chats (geo + short intel)."""
+    from modules.channel_geo import apply_geo_to_channel, format_geo_label
+    from modules.channel_intel import gather_channel_intel
+    from modules.profile import lookup_target
+
+    rows: list[dict] = []
+    for ch in commons[:limit]:
+        seed = f"@{ch['username']}" if ch.get("username") else str(ch.get("id") or "")
+        if not seed:
+            continue
+        row = {
+            "seed": seed,
+            "id": ch.get("id"),
+            "title": ch.get("title"),
+            "username": ch.get("username"),
+            "megagroup": ch.get("megagroup"),
+            "broadcast": ch.get("broadcast"),
+        }
+        apply_geo_to_channel(row)
+        try:
+            prof = await lookup_target(client, seed, join_invite=False)
+            if prof:
+                row["profile_id"] = prof.get("id")
+                row["participants"] = prof.get("participants_count")
+                row["title"] = prof.get("title") or row.get("title")
+                row["about"] = prof.get("description") or prof.get("bio")
+                un = prof.get("username")
+                if un not in (None, "None", ""):
+                    row["username"] = un
+                apply_geo_to_channel(row)
+        except Exception as e:
+            row["profile_error"] = f"{type(e).__name__}: {e}"
+        try:
+            intel = await gather_channel_intel(
+                client, seed, join_invite=False, message_limit=25, linked_member_limit=40
+            )
+            if intel:
+                row["intel_notes"] = (intel.get("notes") or [])[:3]
+                ich = intel.get("channel") or {}
+                if ich.get("geo") and ich.get("geo") != "UNK":
+                    row["geo"] = ich.get("geo")
+                    row["geo_label"] = ich.get("geo_label") or format_geo_label(ich)
+                    row["geo_confidence"] = ich.get("geo_confidence")
+        except Exception as e:
+            row["intel_error"] = f"{type(e).__name__}: {e}"
+        row["geo_label"] = format_geo_label(row)
+        rows.append(row)
+
+    if not rows:
+        return
+    ui.report_begin(i18n.t("rpt_common_follow"), kind="intel")
+    t = ui.report_table(i18n.t("tbl_common_follow"))
+    t.add_column("#", style="dim", justify="right", width=4)
+    t.add_column(i18n.t("th_geo"), width=4, justify="center")
+    t.add_column(i18n.t("th_id"), style="cyan")
+    t.add_column(i18n.t("th_title"))
+    t.add_column("@", style="green")
+    for i, r in enumerate(rows, 1):
+        t.add_row(
+            str(i),
+            str(r.get("geo") or "?"),
+            str(r.get("id") or "-"),
+            str(r.get("title") or "-")[:36],
+            f"@{r['username']}" if r.get("username") else "-",
+        )
+    ui.report_print(t)
+    ui.report_end()
+    out = case_dir / "01b_common_chats.json"
+    out.write_text(json.dumps(rows, indent=2, ensure_ascii=False, default=str))
+    artifacts["common_chats"] = str(out)
+    steps.append("common_chats")
 
 
 def _finalize_graph_people(case_dir, artifacts, target, profile, people, ph_report):
@@ -603,49 +875,120 @@ def _finalize_graph_people(case_dir, artifacts, target, profile, people, ph_repo
         artifacts["graph"] = str(g)
 
 
-async def _maybe_pivot(case_dir: Path, artifacts: dict, people: list[dict], limit: int = 3):
+def _collect_pivot_usernames(
+    people: list[dict],
+    *,
+    limit: int = 3,
+) -> tuple[list[str], str]:
+    """Pick @ for Sherlock/Maigret/Holehe.
+
+    Tier 1: high/medium confidence or confirmed membership (membership-grade).
+    Tier 2 fallback: any non-bot with a public @ — soft leads (contacts_search /
+    homonym) still have handles worth pivoting even when membership is unproven.
+
+    Returns (usernames, tier) where tier is "high_medium" | "soft" | "none".
+    """
+    from modules.username_extractor import normalize_username
+
+    def _add(bucket: list[str], person: dict) -> None:
+        if person.get("is_bot"):
+            return
+        u = normalize_username(person.get("username"))
+        if u and u not in bucket:
+            bucket.append(u)
+
+    strong: list[str] = []
+    soft: list[str] = []
+    for p in people or []:
+        conf = confidence_of(p)
+        if conf in ("high", "medium") or p.get("membership") == "confirmed":
+            _add(strong, p)
+        else:
+            _add(soft, p)
+        if len(strong) >= limit:
+            break
+
+    if strong:
+        return strong[:limit], "high_medium"
+    if soft:
+        return soft[:limit], "soft"
+    return [], "none"
+
+
+async def _offer_and_run_pivot(
+    case_dir: Path,
+    artifacts: dict,
+    people: list[dict],
+    *,
+    run_pivot: bool | None,
+    limit: int = 3,
+) -> bool:
+    """Prompt only when @ exist; run pivot; return True if artifact written."""
+    names, tier = _collect_pivot_usernames(people, limit=limit)
+    if not names:
+        if run_pivot is True:
+            ui.warn(i18n.t("pivot_no_usernames"))
+        return False
+
+    shown = ", ".join(f"@{u}" for u in names)
+    if run_pivot is None:
+        key = "inv_offer_pivot_soft" if tier == "soft" else "inv_offer_pivot"
+        run_pivot = ui.prompt_yes_no(
+            i18n.t(key, n=len(names), names=shown),
+            default=False,
+        )
+    if not run_pivot:
+        return False
+    if tier == "soft":
+        ui.tip(i18n.t("pivot_soft_tip", names=shown))
+    return await _maybe_pivot(case_dir, artifacts, people, limit=limit, names=names)
+
+
+async def _maybe_pivot(
+    case_dir: Path,
+    artifacts: dict,
+    people: list[dict],
+    limit: int = 3,
+    names: list[str] | None = None,
+) -> bool:
     from modules.sherlock_pivot import (
         display_pivot,
         export_pivot_csv,
-        find_sherlock,
-        run_sherlock_batch,
+        run_unified_batch,
         summarise_pivot,
+        tools_status,
     )
-    from modules.username_extractor import normalize_username
 
-    if not find_sherlock():
-        ui.warn(i18n.t("pivot_sherlock_missing"))
-        return
-    names = []
-    for p in people:
-        if p.get("is_bot"):
-            continue
-        if confidence_of(p) not in ("high", "medium") and p.get("membership") != "confirmed":
-            continue
-        u = normalize_username(p.get("username"))
-        if u and u not in names:
-            names.append(u)
-        if len(names) >= limit:
-            break
+    if not any(tools_status().values()):
+        ui.warn(i18n.t("pivot_tools_missing"))
+        ui.tip(i18n.t("pivot_tools_install"))
+        return False
+    if names is None:
+        names, _tier = _collect_pivot_usernames(people, limit=limit)
     if not names:
         ui.warn(i18n.t("pivot_no_usernames"))
-        return
-    ui.scan_begin(f"Sherlock pivot × {len(names)}")
-    results = await run_sherlock_batch(names, concurrency=1, delay=0.5, timeout=45)
+        return False
+    ui.scan_begin(f"Pivot S+M+H × {len(names)} ({', '.join('@'+u for u in names)})")
+    results = await run_unified_batch(
+        names, guess_emails=True, concurrency=1, delay=0.5, timeout=45, maigret_top=40
+    )
     ui.scan_end()
     display_pivot(results)
     summary = summarise_pivot(results)
     out = {
         "scraped_at": datetime.utcnow().isoformat() + "Z",
-        "tool": "sherlock",
+        "tool": "sherlock+maigret+holehe+advanced",
+        "tools_status": tools_status(),
+        "usernames": names,
         "results": results,
         "summary": summary,
     }
-    j = case_dir / "07_pivot.json"
+    j = case_dir / "08_pivot.json"
     j.write_text(json.dumps(out, indent=2, ensure_ascii=False, default=str))
-    export_pivot_csv(summary, case_dir / "07_pivot.csv")
+    export_pivot_csv(summary, case_dir / "08_pivot.csv")
     artifacts["pivot"] = str(j)
-    artifacts["pivot_csv"] = str(case_dir / "07_pivot.csv")
+    artifacts["pivot_csv"] = str(case_dir / "08_pivot.csv")
+    return True
 
 
 def _build_manifest(target, kind, created, surface, steps, notes, artifacts, people, members):
@@ -761,5 +1104,6 @@ async def investigate_discovery(
     }
     write_manifest(case_dir, manifest)
     ui.ok(i18n.t("inv_case_saved", path=str(case_dir)))
+    ui.case_set_artifacts(artifacts)
     ui.case_end(summary=i18n.t("inv_case_saved", path=str(case_dir)))
     return manifest

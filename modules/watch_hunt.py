@@ -1153,5 +1153,4 @@ def display_watch_hunt(report: dict) -> None:
                 ("; ".join(s.get("errors") or [])[:36] or "-"),
             )
         ui.report_print(st)
-    ui.report_notes([i18n.t("open_graph_hint")])
     ui.report_end()

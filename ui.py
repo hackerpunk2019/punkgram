@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import os
 from enum import Enum
+from io import StringIO
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 import click
 from rich.console import Console
@@ -28,6 +29,14 @@ _PROGRESS_STYLE = "#64748b"  # slate — tenui durante i caricamenti
 _PROGRESS_PREFIX = "···"
 _REPORT_STYLE = "green"
 _CASE_STYLE = "bright_blue"
+# Cycle border colors so Report 1 / 2 / 3 are visually distinct
+_REPORT_BORDER_CYCLE = (
+    "bright_green",
+    "bright_cyan",
+    "bright_magenta",
+    "bright_yellow",
+    "bright_blue",
+)
 
 
 class Phase(str, Enum):
@@ -49,7 +58,61 @@ _case_ctx: dict = {
     "target": "",
     "case_dir": "",
     "index": 0,
+    "reports": [],  # accordion metadata for HTML + fold
+    "artifacts": {},
 }
+# Open report number (for END REPORT N fence) + session seq (standalone modules)
+_open_report_n: int = 0
+_open_report_style: str = _REPORT_STYLE
+_session_report_seq: int = 0
+# Terminal "curtain" fold: buffer body until user expands
+_fold_enabled: bool = False
+_fold_active: bool = False
+_fold_buffer: list[Any] = []
+_open_report_meta: dict = {}
+
+
+def _report_border_style(n: int) -> str:
+    """Distinct color per report index so blocks don't blend together."""
+    if n <= 0:
+        return _REPORT_STYLE
+    return _REPORT_BORDER_CYCLE[(n - 1) % len(_REPORT_BORDER_CYCLE)]
+
+
+def report_fold_enabled() -> bool:
+    """Curtain mode: collapse report bodies behind expand prompt.
+
+    Default ON during a guided case. Override with PUNKGRAM_REPORT_FOLD=0/1.
+    """
+    env = os.environ.get("PUNKGRAM_REPORT_FOLD", "").strip().lower()
+    if env in {"0", "false", "no", "off"}:
+        return False
+    if env in {"1", "true", "yes", "on"}:
+        return True
+    return bool(_case_ctx.get("active"))
+
+
+def _render_capture(renderable) -> str:
+    buf = StringIO()
+    c = Console(
+        file=buf,
+        width=max(80, console.width or 100),
+        force_terminal=True,
+        color_system=console.color_system,
+        highlight=False,
+    )
+    c.print(renderable)
+    return buf.getvalue()
+
+
+def _emit(renderable) -> None:
+    """Print to console, or buffer when curtain fold is active."""
+    global _test_scroll_lines
+    if _fold_active:
+        _fold_buffer.append(renderable)
+        return
+    _test_scroll_lines += 1
+    console.print(renderable)
 
 
 def is_verbose() -> bool:
@@ -68,7 +131,7 @@ def get_phase() -> Phase:
 TOOL_NAME = "PunkGram"
 TOOL_SLUG = "punkgram"
 TOOL_TAGLINE = "HackerPunk Telegram OSINT Toolkit"
-TOOL_VERSION = "0.5.1-test"
+TOOL_VERSION = "0.5.2-test"
 TOOL_STAGE = "sessions · persistent client · invite health"
 AUTHOR = "@hackerpunk2019 — PhD Curzi Fernando L."
 LAB = "HackerPunk Lab"
@@ -327,32 +390,77 @@ def tip(msg: str):
     console.print(f"[dim]ℹ  {msg}[/dim]")
 
 
-def path_link(path: str | Path, *, label: str | None = None) -> str:
-    """Rich markup: clickable ``file://`` link (terminals that support OSC-8)."""
+def path_link(
+    path: str | Path,
+    *,
+    label: str | None = None,
+    fragment: str | None = None,
+) -> str:
+    """Rich markup: clickable ``file://`` link (terminals that support OSC-8).
+
+    ``fragment`` becomes ``#report-N`` so a click opens the HTML accordion
+    already scrolled to that REPORT panel.
+    """
     from rich.markup import escape
 
     p = Path(path).expanduser().resolve()
     uri = p.as_uri()
+    if fragment:
+        uri = f"{uri}#{str(fragment).lstrip('#')}"
     text = label or str(p)
     return f"[link={uri}][bold cyan underline]{escape(text)}[/bold cyan underline][/link]"
 
 
-def announce_graph(path: str | Path | None) -> None:
-    """Print graph path as a clickable link (all report surfaces)."""
+def _plain_capture(renderable) -> str:
+    """Capture renderable as plain text (for HTML accordion body dump)."""
+    buf = StringIO()
+    c = Console(
+        file=buf,
+        width=max(80, console.width or 100),
+        force_terminal=False,
+        no_color=True,
+        highlight=False,
+    )
+    c.print(renderable)
+    return buf.getvalue()
+
+
+def _refresh_case_accordion() -> Path | None:
+    """Rewrite live accordion HTML so each REPORT gets a clickable terminal link."""
+    case_dir = _case_ctx.get("case_dir")
+    if not case_dir or not _case_ctx.get("active"):
+        return None
+    if not (_case_ctx.get("reports") or _case_ctx.get("artifacts")):
+        return None
+    try:
+        from modules.report_accordion import write_case_accordion
+
+        return write_case_accordion(
+            case_dir,
+            target=str(_case_ctx.get("target") or ""),
+            reports=list(_case_ctx.get("reports") or []),
+            artifacts=dict(_case_ctx.get("artifacts") or {}),
+        )
+    except Exception:
+        return None
+
+
+def announce_report_click(n: int, path: str | Path | None, *, title: str = "") -> None:
+    """Print OSC-8 click target that opens REPORT N in the HTML accordion."""
     if not path:
         return
     p = Path(path).expanduser().resolve()
     if not p.exists():
-        tip(i18n.t("graph_missing", path=str(path)))
         return
-    if _phase == Phase.SCAN:
-        scan_end()
-    global _test_scroll_lines
-    _test_scroll_lines += 1
+    label = i18n.t("report_click_label", n=n, title=title or f"#{n}")
     console.print(
-        f"[green]✔  {i18n.t('graph_saved_label')}[/green] {path_link(p)}"
+        f"[bold]▶[/bold] {path_link(p, label=label, fragment=f'report-{n}')}"
     )
-    tip(i18n.t("open_graph_hint"))
+
+
+def announce_graph(path: str | Path | None) -> None:
+    """Graphs stay silent in CLI — opened from the HTML accordion tabs instead."""
+    return
 
 
 def ok(msg: str):
@@ -496,11 +604,19 @@ def case_begin(
     label: str | None = None,
 ) -> None:
     """Open a multi-report investigation context so later reports show linkage."""
+    global _session_report_seq, _open_report_n, _fold_enabled, _fold_active, _fold_buffer
     _case_ctx["active"] = True
     _case_ctx["label"] = label or i18n.t("case_ctx_label")
     _case_ctx["target"] = target or ""
     _case_ctx["case_dir"] = str(case_dir or "")
     _case_ctx["index"] = 0
+    _case_ctx["reports"] = []
+    _case_ctx["artifacts"] = {}
+    _session_report_seq = 0
+    _open_report_n = 0
+    _fold_enabled = report_fold_enabled()
+    _fold_active = False
+    _fold_buffer = []
     blank(1)
     bits = [f"[bold]{_case_ctx['label']}[/bold]"]
     if _case_ctx["target"]:
@@ -509,9 +625,7 @@ def case_begin(
         bits.append(f"[dim]{_case_ctx['case_dir']}[/dim]")
     console.print(
         Panel(
-            " · ".join(bits)
-            + "\n"
-            + f"[dim]{i18n.t('case_ctx_hint')}[/dim]",
+            " · ".join(bits),
             title=i18n.t("case_ctx_title"),
             border_style=_CASE_STYLE,
             box=box.ROUNDED,
@@ -520,8 +634,15 @@ def case_begin(
     )
 
 
+def case_set_artifacts(artifacts: dict | None) -> None:
+    """Attach case artifact paths for the HTML accordion at case_end."""
+    if artifacts:
+        _case_ctx["artifacts"] = dict(artifacts)
+
+
 def case_end(summary: str | None = None) -> None:
     """Close investigation context after the last related report."""
+    global _fold_active, _fold_buffer, _fold_enabled
     if not _case_ctx.get("active"):
         return
     n = int(_case_ctx.get("index") or 0)
@@ -534,8 +655,60 @@ def case_end(summary: str | None = None) -> None:
     console.print(
         Panel(body, title=i18n.t("case_ctx_end_title"), border_style=_CASE_STYLE, box=box.ROUNDED)
     )
+
+    # HTML accordion with openable REPORT 1 / 2 / 3 curtains
+    accordion_path = None
+    case_dir = _case_ctx.get("case_dir")
+    if case_dir and (_case_ctx.get("reports") or _case_ctx.get("artifacts")):
+        try:
+            from modules.report_accordion import write_case_accordion
+
+            accordion_path = write_case_accordion(
+                case_dir,
+                target=str(_case_ctx.get("target") or ""),
+                reports=list(_case_ctx.get("reports") or []),
+                artifacts=dict(_case_ctx.get("artifacts") or {}),
+            )
+            announce_accordion(accordion_path)
+        except Exception as e:
+            tip(f"accordion export skipped: {type(e).__name__}: {e}")
+
     _case_ctx["active"] = False
     _case_ctx["index"] = 0
+    _case_ctx["reports"] = []
+    _case_ctx["artifacts"] = {}
+    _fold_enabled = False
+    _fold_active = False
+    _fold_buffer = []
+
+
+def announce_accordion(path: str | Path | None) -> None:
+    """Prominent clickable panel for the HTML case report (graphs live inside)."""
+    if not path:
+        return
+    p = Path(path).expanduser().resolve()
+    if not p.exists():
+        return
+    if _phase == Phase.SCAN:
+        scan_end()
+    global _test_scroll_lines
+    _test_scroll_lines += 1
+    blank(1)
+    link = path_link(p, label=i18n.t("accordion_open_cta"))
+    console.print(
+        Panel(
+            f"[bold bright_green]{i18n.t('accordion_banner_title')}[/bold bright_green]\n\n"
+            f"[bold]▶ {link}[/bold]\n\n"
+            f"[dim]{i18n.t('accordion_banner_hint')}[/dim]\n"
+            f"[dim]{p}[/dim]",
+            title=f"[bold bright_green]{i18n.t('accordion_banner_box')}[/bold bright_green]",
+            border_style="bright_green",
+            box=box.DOUBLE,
+            padding=(1, 2),
+            expand=True,
+        )
+    )
+    blank(1)
 
 
 def report_begin(
@@ -546,41 +719,26 @@ def report_begin(
     explain: str | None = None,
     relate: str | None = None,
 ) -> None:
-    """Structured report block: optional case linkage + what you are reading."""
-    global _phase
+    """Structured report block: clear numbered fence + optional curtain fold."""
+    global _phase, _open_report_n, _open_report_style
+    global _session_report_seq, _fold_active, _fold_buffer, _open_report_meta
     # Never mix spinner with report tables
     if _phase == Phase.SCAN:
         scan_end()
     _phase = Phase.REPORT
 
-    blank(1)
-    console.print(Rule(style=_REPORT_STYLE))
-    part_tag = ""
+    # Number every report: case index when investigating, else session sequence
     if _case_ctx.get("active"):
         _case_ctx["index"] = int(_case_ctx.get("index") or 0) + 1
-        part_tag = f"  #{_case_ctx['index']}"
-        link = i18n.t(
-            "case_ctx_part",
-            n=_case_ctx["index"],
-            target=_case_ctx.get("target") or "—",
-        )
-        console.print(f"[{_CASE_STYLE}]┌─ {link}[/{_CASE_STYLE}]")
+        n = int(_case_ctx["index"])
+    else:
+        _session_report_seq = int(_session_report_seq or 0) + 1
+        n = _session_report_seq
+    _open_report_n = n
+    border = _report_border_style(n)
+    _open_report_style = border
+    bg = border.replace("bright_", "")
 
-    badge = i18n.t("report_badge").rstrip() + f"{part_tag} "
-    console.print(
-        Rule(
-            Text.assemble(
-                (badge, "bold white on dark_green"),
-                (" ", ""),
-                (title, "bold green"),
-            ),
-            style=_REPORT_STYLE,
-        )
-    )
-    if subtitle:
-        console.print(f"[dim]{subtitle}[/dim]")
-
-    # What am I reading? + how it links to other reports
     exp = explain
     rel = relate
     if kind:
@@ -592,36 +750,116 @@ def report_begin(
             key = f"relate_{kind}"
             val = i18n.t(key)
             rel = val if val != key else None
-    if exp or rel:
-        lines = []
-        if exp:
-            lines.append(f"[bold]{i18n.t('report_reading')}[/bold]\n{exp}")
-        if rel:
-            lines.append(f"[bold]{i18n.t('report_links')}[/bold]\n[cyan]→ {rel}[/cyan]")
-        console.print(
-            Panel(
-                "\n\n".join(lines),
-                title=i18n.t("report_context_title"),
-                border_style="dim cyan",
-                box=box.ROUNDED,
-                padding=(0, 1),
-            )
+
+    _open_report_meta = {
+        "n": n,
+        "title": title,
+        "subtitle": subtitle or "",
+        "kind": kind or "",
+        "explain": exp or "",
+        "relate": rel or "",
+        "border": border,
+    }
+    if _case_ctx.get("active"):
+        _case_ctx.setdefault("reports", []).append(dict(_open_report_meta))
+
+    # Curtain: buffer body; always show the numbered header
+    _fold_buffer = []
+    _fold_active = bool(_fold_enabled or report_fold_enabled())
+
+    blank(2)
+    console.print(Rule(style=border, characters="═"))
+
+    # Lean header: badge + title + target only (no didactic fluff)
+    head_lines = [
+        f"[bold white on {bg}]  {i18n.t('report_num_badge', n=n)}  [/]"
+        f"  [bold {border}]{title}[/bold {border}]"
+    ]
+    target = ""
+    if _case_ctx.get("active"):
+        target = str(_case_ctx.get("target") or "")
+    sub = (subtitle or "").strip()
+    if target and sub and sub != target:
+        head_lines.append(f"[dim]{target}[/dim]  ·  [dim]{sub}[/dim]")
+    elif target or sub:
+        head_lines.append(f"[dim]{target or sub}[/dim]")
+
+    console.print(
+        Panel(
+            "\n".join(head_lines),
+            title=f"[bold]{i18n.t('report_num_title', n=n)}[/bold]",
+            border_style=border,
+            box=box.DOUBLE,
+            padding=(0, 1),
+            expand=True,
         )
+    )
+    # explain/relate stay in meta for HTML accordion only — not printed in terminal
 
 
 def report_end() -> None:
-    """Close the report block so the next prompt/save stands apart."""
-    global _phase
-    if _case_ctx.get("active"):
-        console.print(f"[{_CASE_STYLE}]└─ {i18n.t('case_ctx_part_end')}[/{_CASE_STYLE}]")
-    end_label = i18n.t("report_end_badge")
-    console.print(
-        Rule(
-            Text(end_label, style="bold white on dark_green"),
-            style=_REPORT_STYLE,
+    """Close report: clickable accordion link + optional expand curtain."""
+    global _phase, _open_report_n, _open_report_style, _fold_active, _fold_buffer
+    n = int(_open_report_n or 0)
+    border = _open_report_style or _REPORT_STYLE
+    title = str(_open_report_meta.get("title") or "")
+
+    # Persist plain-text body into case report meta (for HTML click target)
+    if _fold_buffer and _case_ctx.get("active") and n > 0:
+        try:
+            body_text = "".join(_plain_capture(item) for item in _fold_buffer)
+        except Exception:
+            body_text = ""
+        for rep in _case_ctx.get("reports") or []:
+            if int(rep.get("n") or 0) == n:
+                if body_text.strip():
+                    rep["body_text"] = body_text
+                break
+
+    # Live accordion so Ctrl/Cmd+click works immediately (not only at case_end)
+    accordion_path = _refresh_case_accordion()
+
+    # Curtain: click → browser; Y/n → expand in-terminal (no extra panels)
+    if _fold_active and _fold_buffer:
+        if accordion_path:
+            announce_report_click(n, accordion_path, title=title)
+        expand = prompt_yes_no(
+            i18n.t("report_fold_expand", n=n),
+            default=(n == 1 and not accordion_path),
         )
-    )
+        if expand:
+            for item in _fold_buffer:
+                console.print(item)
+        elif not accordion_path:
+            tip(i18n.t("report_fold_skipped", n=n))
+    elif _fold_buffer and not _fold_active:
+        for item in _fold_buffer:
+            console.print(item)
+        if accordion_path and n > 0:
+            announce_report_click(n, accordion_path, title=title)
+
+    _fold_active = False
+    _fold_buffer = []
+
+    # Compact close fence (no didactic end panel)
+    if n > 0:
+        console.print(
+            Rule(
+                f"[bold]{i18n.t('report_num_end_title', n=n)}[/bold]",
+                style=border,
+            )
+        )
+    else:
+        console.print(
+            Rule(
+                Text(i18n.t("report_end_badge"), style="bold white on dark_green"),
+                style=_REPORT_STYLE,
+            )
+        )
+    console.print(Rule(style=border, characters="═"))
     blank(1)
+    _open_report_n = 0
+    _open_report_style = _REPORT_STYLE
     if _phase == Phase.REPORT:
         _phase = Phase.IDLE
 
@@ -633,12 +871,17 @@ def report_table(
     show_lines: bool = False,
 ) -> Table:
     """Standard ordered table for REPORT blocks (never use during SCAN)."""
+    border = _open_report_style or _REPORT_STYLE
+    n = int(_open_report_n or 0)
+    tbl_title = f"[bold]{title}[/bold]"
+    if n > 0:
+        tbl_title = f"[bold]{title}[/bold]  [dim]· report {n}[/dim]"
     return Table(
-        title=f"[bold]{title}[/bold]",
+        title=tbl_title,
         box=box_style,
         show_header=True,
         header_style="bold cyan",
-        border_style=_REPORT_STYLE,
+        border_style=border,
         show_lines=show_lines,
         pad_edge=True,
         padding=(0, 1),
@@ -655,7 +898,7 @@ def report_kv(title: str, rows: list[tuple[str, object]]) -> None:
             continue
         t.add_row(str(k), str(v))
     if t.row_count:
-        console.print(t)
+        _emit(t)
 
 
 def report_notes(notes: list | None, *, title: str | None = None) -> None:
@@ -675,17 +918,16 @@ def report_notes(notes: list | None, *, title: str | None = None) -> None:
     t.add_column(i18n.t("th_note"), overflow="fold")
     for i, n in enumerate(clean, 1):
         t.add_row(str(i), n)
-    console.print(t)
+    _emit(t)
 
 
 def report_print(renderable) -> None:
-    """Print a table/panel only inside an open REPORT fence."""
+    """Print a table/panel only inside an open REPORT fence (fold-aware)."""
     if _phase != Phase.REPORT:
-        # Ensure we never dump report tables into SCAN spinner
         if _phase == Phase.SCAN:
             scan_end()
         _phase_set_report()
-    console.print(renderable)
+    _emit(renderable)
 
 
 def _phase_set_report() -> None:
@@ -789,6 +1031,10 @@ def show_advanced_menu():
     row("9", "act_watchlist", "menu_9")
     row("10", "act_track", "menu_10")
     row("11", "act_pivot", "menu_15")
+    _menu_cat(table, "cat_monitor", "cat_monitor_tip")
+    row("12", "act_bulk_search", "menu_bulk")
+    row("13", "act_live_monitor", "menu_live")
+    row("14", "act_phone_osint", "menu_phone")
     _menu_sep(table)
     row("0", "act_back", "menu_back")
     console.print(table)
@@ -833,6 +1079,44 @@ def prompt_choice(
         show_choices=False,
         show_default=False,
     )
+
+
+def prompt_main_menu(
+    *,
+    choices: list[str] | None = None,
+    default: str = "1",
+    max_attempts: int = 5,
+) -> tuple[str, str | None]:
+    """Main menu: accept ``0-7`` OR paste a Telegram target → investigation 1.
+
+    Returns ``("choice", "1")`` or ``("target", "https://t.me/…")``.
+    """
+    from modules.input_gate import validate_target
+
+    opts = choices or ["0", "1", "2", "3", "4", "5", "6", "7"]
+    tip(i18n.t("menu_paste_target_hint"))
+    for attempt in range(1, max_attempts + 1):
+        raw = prompt_str(
+            i18n.t("choose_option"),
+            default=default,
+            empty_hint=guide(i18n.t("guide_menu_or_target")),
+        )
+        if not raw:
+            raw = default
+        key = raw.strip()
+        if key in opts:
+            return ("choice", key)
+        # Bare number already covered; anything else may be a seed target
+        result = validate_target(key)
+        if result.ok and result.value:
+            ok(i18n.t("menu_target_shortcut", target=str(result.value)))
+            return ("target", str(result.value))
+        err(result.error or i18n.t("input_target_bad"))
+        tip(i18n.t("menu_paste_target_retry"))
+        if attempt < max_attempts:
+            tip(i18n.t("input_retry", n=max_attempts - attempt))
+    err(i18n.t("input_abort_search"))
+    return ("choice", "0")
 
 
 def prompt_str(
@@ -1130,6 +1414,18 @@ def configure_language_wizard() -> str:
     return lang
 
 
+def _path_under_sessions(path) -> bool:
+    """True if ``path`` resolves under ``output/session/``."""
+    from pathlib import Path
+    from modules import inv_session
+
+    try:
+        Path(path).expanduser().resolve().relative_to(inv_session.SESSIONS_ROOT.resolve())
+        return True
+    except Exception:
+        return False
+
+
 def maybe_save_json(
     data,
     default_out: str,
@@ -1140,23 +1436,33 @@ def maybe_save_json(
     kind: str | None = None,
     slug: str | None = None,
 ) -> bool:
+    """Save JSON into the active investigation session (never loose under ``output/``)."""
     import utils
     from pathlib import Path
+    from modules import inv_session
 
-    # Prefer active investigation session under output/session/
-    path = output or default_out
-    session_bound = False
-    if not output:
+    stem = Path(output or default_out).stem
+    k = kind or stem.split("_")[0] or "report"
+    bit = slug or stem
+
+    # Always land under output/session/ — create/activate a session if needed.
+    # Explicit ``output=`` is kept only when already inside a session tree.
+    path: str
+    session_bound = True
+    if output and _path_under_sessions(output):
+        path = str(output)
+    else:
         try:
-            from modules import inv_session
-
-            if inv_session.get_active_id():
-                stem = Path(default_out).stem
-                k = kind or stem.split("_")[0] or "report"
-                path = str(inv_session.propose_report_path(k, slug=slug or stem))
-                session_bound = True
+            inv_session.ensure_active_session(name=bit, kind=k)
+            path = str(inv_session.propose_report_path(k, slug=bit))
         except Exception:
-            path = output or default_out
+            # Last resort: still create session layout
+            meta = inv_session.create_session(bit or k, kind=k, activate=True)
+            path = str(
+                inv_session.ensure_layout(inv_session.SESSIONS_ROOT / meta["id"])
+                / "reports"
+                / f"{stem}.json"
+            )
 
     rule(f"[dim]{i18n.t('save_report')}[/dim]", style="dim")
     tip(i18n.t("path_proposed", path=path))
@@ -1165,27 +1471,24 @@ def maybe_save_json(
         return False
 
     def _after_save(saved_path: str) -> None:
-        if session_bound or "output/session/" in str(saved_path).replace("\\", "/"):
-            try:
-                from modules import inv_session
-
-                sid = inv_session.get_active_id()
-                if sid:
-                    p = Path(saved_path)
-                    try:
-                        rel = str(
-                            p.resolve().relative_to(inv_session.session_path(sid).resolve())
-                        )
-                    except Exception:
-                        rel = str(p)
-                    inv_session.catalog_add(
-                        kind or "report",
-                        rel,
-                        title=Path(saved_path).name,
-                        session_id=sid,
+        try:
+            sid = inv_session.get_active_id()
+            if sid and _path_under_sessions(saved_path):
+                p = Path(saved_path)
+                try:
+                    rel = str(
+                        p.resolve().relative_to(inv_session.session_path(sid).resolve())
                     )
-            except Exception:
-                pass
+                except Exception:
+                    rel = str(p)
+                inv_session.catalog_add(
+                    k,
+                    rel,
+                    title=Path(saved_path).name,
+                    session_id=sid,
+                )
+        except Exception:
+            pass
         try:
             from modules.graph_export import maybe_export_graph
 
@@ -1196,7 +1499,7 @@ def maybe_save_json(
             tip(f"graph export skipped: {type(e).__name__}: {e}")
 
     do_write = False
-    if force_save or output:
+    if force_save or (output and _path_under_sessions(output)):
         do_write = True
     elif session_bound:
         do_write = prompt_yes_no(i18n.t("save_json", path=path), default=True)
@@ -1205,15 +1508,10 @@ def maybe_save_json(
 
     if do_write:
         # Re-allocate under lock so preview (--no-save / decline) never burns seq
-        if session_bound and not output:
+        # (skip when caller already gave an in-session path)
+        if not (output and _path_under_sessions(output)):
             try:
-                from modules import inv_session
-
-                stem = Path(default_out).stem
-                k = kind or stem.split("_")[0] or "report"
-                path = str(
-                    inv_session.allocate_report_path(k, slug=slug or stem)
-                )
+                path = str(inv_session.allocate_report_path(k, slug=bit))
             except Exception:
                 pass
         utils.save_json(data, path)

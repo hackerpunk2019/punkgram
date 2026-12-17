@@ -132,7 +132,7 @@ async def download_media_from_messages(
     client: TelegramClient,
     messages: list[dict],
     entity,
-    output_dir: str = "output/media",
+    output_dir: str | None = None,
     analyze_exif: bool = True,
     max_files: int | None = None,
     max_bytes: int = DEFAULT_MAX_BYTES,
@@ -143,7 +143,13 @@ async def download_media_from_messages(
 
     Why it used to look "stuck": large videos live on another Telegram DC;
     Telethon re-auths silently with no UI. A dropped DC left the await hanging.
+
+    Default ``output_dir`` is the active session/run ``media/`` folder.
     """
+    if not output_dir:
+        from modules import inv_session
+
+        output_dir = str(inv_session.artifact_dir("media"))
     os.makedirs(output_dir, exist_ok=True)
     results: list[dict] = []
     skipped: list[dict] = []

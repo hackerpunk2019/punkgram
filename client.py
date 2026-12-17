@@ -10,6 +10,7 @@ import re
 import secrets
 import shutil
 import sqlite3
+import time
 from pathlib import Path
 
 from telethon import TelegramClient
@@ -48,6 +49,53 @@ _canonical_lock_fd = None
 _run_session_stem: str | None = None  # path stem passed to TelegramClient
 _run_id: str | None = None
 _cleanup_registered = False
+
+# Process-wide ResolveUsername FloodWait budget — stop storms that re-hit @resolve
+_username_flood_until: float = 0.0
+_username_flood_secs: int = 0
+_username_flood_announced: bool = False
+
+
+def note_username_flood(seconds: int) -> None:
+    """Record Telegram ResolveUsername FloodWait; block further @resolves until expiry."""
+    global _username_flood_until, _username_flood_secs, _username_flood_announced
+    secs = max(1, int(seconds or 0))
+    until = time.time() + secs
+    if until > _username_flood_until:
+        _username_flood_until = until
+        _username_flood_secs = secs
+        _username_flood_announced = False
+
+
+def username_flood_remaining() -> int:
+    """Seconds left on username-resolve cooldown (0 = clear)."""
+    rem = int(_username_flood_until - time.time())
+    return rem if rem > 0 else 0
+
+
+def username_flood_blocked() -> bool:
+    return username_flood_remaining() > 0
+
+
+def _mark_username_flood_announced() -> bool:
+    """Return True if this is the first announcement for the current cooldown."""
+    global _username_flood_announced
+    if _username_flood_announced:
+        return False
+    _username_flood_announced = True
+    return True
+
+
+def _is_username_resolve_key(key) -> bool:
+    """True when get_entity would call ResolveUsername (not numeric id / invite)."""
+    if not isinstance(key, str):
+        return False
+    s = key.strip()
+    if re.fullmatch(r"-?\d{5,}", s):
+        return False
+    if s.startswith("+"):
+        return False
+    return True
 _shutting_down = False
 
 
@@ -838,11 +886,21 @@ async def resolve_entity(client: TelegramClient, target: str | int, *, join_invi
     candidates = normalize_target(target)
     last_err = None
     flood_hit = False
+    rem = username_flood_remaining()
 
     for cand in candidates:
+        # Prefer int for pure numeric ids (user/channel peer)
+        key = int(cand) if isinstance(cand, str) and re.fullmatch(r"-?\d{5,}", cand) else cand
+        # Skip ResolveUsername API while cooldown is active (still try numeric ids)
+        if _is_username_resolve_key(key) and rem > 0:
+            flood_hit = True
+            last_err = FloodWaitError(request=None, capture=rem)
+            ui.scan_log(
+                f"ResolveUsername cooldown ~{rem}s — skip API for '{cand}', "
+                "try dialog/id fallback"
+            )
+            break
         try:
-            # Prefer int for pure numeric ids (user/channel peer)
-            key = int(cand) if isinstance(cand, str) and re.fullmatch(r"-?\d{5,}", cand) else cand
             entity = await client.get_entity(key)
             if str(cand) != str(target):
                 ui.scan_log(
@@ -852,8 +910,11 @@ async def resolve_entity(client: TelegramClient, target: str | int, *, join_invi
         except FloodWaitError as e:
             flood_hit = True
             last_err = e
+            note_username_flood(int(getattr(e, "seconds", 0) or 0))
+            rem = username_flood_remaining()
             ui.scan_log(
-                f"FloodWait {e.seconds}s su resolve '{cand}' — fallback dialog"
+                f"FloodWait {e.seconds}s su resolve '{cand}' — fallback dialog "
+                f"(cooldown {rem}s)"
             )
             break
         except (UsernameNotOccupiedError, UsernameInvalidError, ValueError, TypeError) as e:
@@ -909,15 +970,28 @@ async def resolve_entity(client: TelegramClient, target: str | int, *, join_invi
         )
         raise ValueError(f"Ambiguous dialog title: {target} → {opts}")
 
-    flood_note = " (FloodWait — retry later or use numeric id)" if flood_hit else ""
-    ui.err(f"Cannot resolve '{target}'{flood_note}.")
-    ui.tip(
-        "Username pubblico rimosso/migrato? Opzioni: entra in Telegram e usa "
-        "il titolo, invite t.me/+HASH, oppure id -100… "
-        f"| tried={', '.join(candidates)} | last_error={last_err}"
+    rem = username_flood_remaining()
+    flood_note = (
+        f" (FloodWait — retry in ~{rem}s / {rem // 60}m, or use numeric id)"
+        if flood_hit or rem > 0
+        else ""
     )
-    # Re-raise FloodWait so callers can short-circuit storms (hunt related refs, etc.)
+    if _mark_username_flood_announced() or not (flood_hit or rem > 0):
+        ui.err(f"Cannot resolve '{target}'{flood_note}.")
+        ui.tip(
+            "Username pubblico rimosso/migrato? Opzioni: entra in Telegram e usa "
+            "il titolo, invite t.me/+HASH, oppure id -100… "
+            f"| tried={', '.join(candidates)} | last_error={last_err}"
+        )
+    else:
+        ui.scan_log(
+            f"Resolve skipped for '{target}' — username FloodWait ~{rem}s left "
+            "(use numeric id / dialog title)"
+        )
+    # Re-raise FloodWait so callers can short-circuit storms
     if flood_hit and isinstance(last_err, FloodWaitError):
         raise last_err
+    if rem > 0:
+        raise FloodWaitError(request=None, capture=rem)
     raise ValueError(f"Cannot resolve target: {target}")
 

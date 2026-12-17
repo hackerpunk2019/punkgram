@@ -1,6 +1,7 @@
 # PunkGram — runtime dependencies (Python 3.10+)
 # Install:  python3 -m venv venv && source venv/bin/activate && pip install -r requirements.txt
-# Verified: 2026-12-04 against venv (Telethon 1.46 / Rich 15 / Click 8.5 / Flask 3.1)
+# Verified: 2026-12-17 against venv (Telethon 1.46 / Rich 15 / Click 8.5 / Flask 3.1)
+# v0.5.2: no new pip packages (deep identity / phone / live / pivot-advanced use Telethon + requests)
 
 # --- Core CLI / Telegram OSINT ---
 Telethon==1.46.0

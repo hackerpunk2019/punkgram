@@ -5,6 +5,20 @@ Author: [@hackerpunk2019](https://github.com/hackerpunk2019) — PhD Curzi Ferna
 
 Format: newest first.
 
+## v0.5.2-test — 2026-12-17
+
+- **Session-only artifacts**: all recovered media/photos/stories/pivot/files/reports land under `output/session/<id>/` (run folders when a case is open). Loose `output/media|photos|pivot|osint_chain` migrated then removed; `maybe_save_json` always binds to an active session
+- **Deep Telegram identity**: `modules/tg_identity.py` — FullUser deep fields, photo history, stories (+ EXIF/geo) into profile report; avatar mirrored into case `media/profile_<id>.jpg`
+- **Geo intel**: `modules/geo_intel.py` — GPS from media/stories/business + optional `contacts.GetLocated` nearby peers
+- **Channel admin log**: `channels.GetAdminLog` (best-effort) in channel-intel report
+- **People-hunt advanced**: poll votes + read participants; Gephi forwards edgelist CSV
+- **Phone OSINT**: `modules/phone_osint.py` — ResolvePhone / ImportContacts + dorks (+ optional ignorant)
+- **Live / bulk**: `modules/live_monitor.py` — multi-channel keyword search + bounded live NewMessage monitor (Advanced **12–14**)
+- **Pivot advanced**: `modules/pivot_advanced.py` — breach/domain/reverse-image dorks + Wayback CDX / GitHub / Gravatar footprint in unified S+M+H report
+- **Soft-lead pivot**: if no high/medium `@`, offer pivot on contacts/homonym usernames (membership unproven) instead of empty “Nessun username”
+- **Investigation UX**: optional keyword filter on messages step; HTML accordion reports; i18n EN/IT for new sections
+- **Tests**: session artifact routing, cleanup/migrate legacy dirs, soft-pivot collection (50+ pytest)
+
 ## v0.5.1-test — 2026-12-15
 
 - **Home UI**: compact header on loop; dual card (investigation session vs Telegram auth) with reports/next seq/last report

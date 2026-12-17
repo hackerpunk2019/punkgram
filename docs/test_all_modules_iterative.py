@@ -144,7 +144,7 @@ async def run_all(target: str) -> dict:
             client,
             msgs_cache,
             entity,
-            output_dir="output/media",
+            output_dir=None,  # active session media/
             analyze_exif=True,
             max_files=2,
             max_bytes=8 * 1024 * 1024,

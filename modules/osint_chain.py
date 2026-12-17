@@ -214,10 +214,20 @@ async def run_osint_chain(
     max_members: int = 200,
     media_files: int = 8,
     images_only: bool = True,
-    out_dir: str = "output/osint_chain",
+    out_dir: str | None = None,
 ) -> dict:
     """Full non-interactive chain. Returns aggregate report."""
-    out = Path(out_dir)
+    from modules import inv_session
+
+    if not out_dir:
+        out = inv_session.ensure_layout(inv_session.workspace_root()) / "files" / "osint_chain"
+    else:
+        out = Path(out_dir)
+        # Fold any non-session path into the active session tree
+        try:
+            out.resolve().relative_to(inv_session.SESSIONS_ROOT.resolve())
+        except Exception:
+            out = inv_session.ensure_layout(inv_session.workspace_root()) / "files" / "osint_chain"
     out.mkdir(parents=True, exist_ok=True)
     scraped_at = datetime.utcnow().isoformat() + "Z"
     report: dict = {
@@ -497,9 +507,7 @@ async def run_osint_chain(
         from modules.report_guide import print_howto
 
         print_howto("chain")
-        gpath = maybe_export_graph(report, chain_json)
-        if gpath:
-            ui.announce_graph(gpath)
+        maybe_export_graph(report, chain_json)
     except Exception as e:
         ui.tip(f"graph export skipped: {type(e).__name__}: {e}")
 
@@ -566,7 +574,7 @@ async def run_osint_chain(
     ui.report_end()
     ui.ok(f"Chain saved → {ui.path_link(out)}")
 
-    # Case manifest when writing under output/cases/
+    # Case manifest when writing under a session / investigation run
     try:
         if "cases" in out.parts:
             from modules.investigation import write_manifest

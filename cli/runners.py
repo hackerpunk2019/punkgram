@@ -74,6 +74,55 @@ async def _run_track_purge():
         ui.info("Nessun fingerprint spurio da rimuovere.")
 
 
+async def _offer_monitor_pivot(*, limit: int = 3) -> None:
+    """After watch-hunt: offer pivot only when @ exist (prefer medium+, else soft)."""
+    from modules.username_extractor import extract_usernames
+
+    await utils.init_db()
+    strong = await extract_usernames(
+        min_confidence="medium",
+        limit=limit,
+        include_bots=False,
+        include_watchlist=True,
+    )
+    soft: list[dict] = []
+    if not strong:
+        soft = await extract_usernames(
+            min_confidence="low",
+            limit=limit,
+            include_bots=False,
+            include_watchlist=True,
+        )
+    rows = strong or soft
+    names = [r["username"] for r in rows if r.get("username")]
+    if not names:
+        ui.tip(i18n.t("pivot_no_usernames"))
+        return
+    shown = ", ".join(f"@{u}" for u in names)
+    key = "inv_offer_pivot" if strong else "inv_offer_pivot_soft"
+    if not ui.prompt_yes_no(i18n.t(key, n=len(names), names=shown), default=False):
+        return
+    if soft and not strong:
+        ui.tip(i18n.t("pivot_soft_tip", names=shown))
+    await _run_pivot(
+        tool="all",
+        source=None,
+        usernames=names,
+        json_paths=[],
+        limit=limit,
+        min_confidence="low",
+        include_bots=False,
+        concurrency=1,
+        delay=1.0,
+        timeout=60,
+        nsfw=False,
+        output=None,
+        force_save=True,
+        no_save=False,
+        extract_only=False,
+    )
+
+
 async def _run_pivot(
     *,
     tool: str,
@@ -95,9 +144,10 @@ async def _run_pivot(
     from modules.sherlock_pivot import (
         display_pivot,
         export_pivot_csv,
-        find_sherlock,
         run_sherlock_batch,
+        run_unified_batch,
         summarise_pivot,
+        tools_status,
     )
     from modules.username_extractor import (
         display_extracted,
@@ -143,8 +193,9 @@ async def _run_pivot(
         return
 
     stamp = datetime.utcnow().strftime("%Y%m%d_%H%M%S")
-    out_dir = Path("output/pivot")
-    out_dir.mkdir(parents=True, exist_ok=True)
+    from modules import inv_session
+
+    out_dir = inv_session.artifact_dir("pivot")
     txt_path = out_dir / f"usernames_{stamp}.txt"
     export_usernames_txt(rows, txt_path)
     ui.ok(i18n.t("pivot_usernames_saved", path=str(txt_path)))
@@ -160,30 +211,47 @@ async def _run_pivot(
         )
         return
 
-    if tool.lower() != "sherlock":
-        ui.err(f"Tool non supportato: {tool}")
-        return
-
-    if not find_sherlock():
-        ui.err(i18n.t("pivot_sherlock_missing"))
-        ui.tip("Install: pipx install sherlock-project   OR   pip install sherlock-project")
-        return
-
-    ui.step(2, 3, f"Sherlock × {len(rows)}")
+    tool_l = (tool or "all").lower()
     names = [r["username"] for r in rows]
-    results = await run_sherlock_batch(
-        names,
-        concurrency=concurrency,
-        delay=delay,
-        timeout=timeout,
-        nsfw=nsfw,
-    )
+
+    if tool_l in ("all", "unified", "smh"):
+        ui.step(2, 3, f"Pivot Sherlock+Maigret+Holehe × {len(rows)}")
+        results = await run_unified_batch(
+            names,
+            guess_emails=True,
+            concurrency=concurrency,
+            delay=delay,
+            timeout=timeout,
+            nsfw=nsfw,
+            maigret_top=50,
+        )
+        report_tool = "sherlock+maigret+holehe+advanced"
+    elif tool_l == "sherlock":
+        st = tools_status()
+        if not st.get("sherlock"):
+            ui.err(i18n.t("pivot_sherlock_missing"))
+            ui.tip(i18n.t("pivot_tools_install"))
+            return
+        ui.step(2, 3, f"Sherlock × {len(rows)}")
+        results = await run_sherlock_batch(
+            names,
+            concurrency=concurrency,
+            delay=delay,
+            timeout=timeout,
+            nsfw=nsfw,
+        )
+        report_tool = "sherlock"
+    else:
+        ui.err(f"Tool non supportato: {tool} (usa: all|sherlock)")
+        return
+
     display_pivot(results)
 
     summary = summarise_pivot(results)
     report = {
         "scraped_at": datetime.utcnow().isoformat() + "Z",
-        "tool": "sherlock",
+        "tool": report_tool,
+        "tools_status": tools_status(),
         "source_filter": source,
         "usernames_extracted": rows,
         "results": results,
@@ -341,6 +409,104 @@ async def _run_channel_intel(
         output=output,
         force_save=force_save,
         no_save=no_save,
+    )
+
+
+async def _run_bulk_search(
+    *,
+    targets: list[str],
+    keywords: list[str],
+    per_query_limit: int = 30,
+    join_invite: bool = False,
+    output=None,
+    force_save=False,
+    no_save=False,
+):
+    from modules.live_monitor import bulk_keyword_search, display_bulk_search
+
+    ui.banner()
+    ui.section(i18n.t("rpt_bulk_search"), i18n.t("tbl_bulk_hits"))
+    await utils.init_db()
+
+    async def work(client):
+        return await bulk_keyword_search(
+            client, targets, keywords, per_query_limit=per_query_limit, join_invite=join_invite
+        )
+
+    report = await _with_client(work)
+    display_bulk_search(report)
+    ui.maybe_save_json(
+        report,
+        f"output/bulk_search_{datetime.utcnow().strftime('%Y%m%d_%H%M%S')}.json",
+        output=output,
+        force_save=force_save,
+        no_save=no_save,
+        kind="bulk",
+    )
+
+
+async def _run_live_monitor(
+    *,
+    targets: list[str],
+    keywords: list[str],
+    duration_s: int = 120,
+    join_invite: bool = False,
+    output=None,
+    force_save=False,
+    no_save=False,
+):
+    from modules.live_monitor import display_live_monitor, live_monitor
+
+    ui.banner()
+    ui.section(i18n.t("rpt_live_monitor"), i18n.t("tbl_bulk_hits"))
+    await utils.init_db()
+
+    async def work(client):
+        return await live_monitor(
+            client, targets, keywords, duration_s=duration_s, join_invite=join_invite
+        )
+
+    report = await _with_client(work)
+    display_live_monitor(report)
+    ui.maybe_save_json(
+        report,
+        f"output/live_monitor_{datetime.utcnow().strftime('%Y%m%d_%H%M%S')}.json",
+        output=output,
+        force_save=force_save,
+        no_save=no_save,
+        kind="monitor",
+    )
+
+
+async def _run_phone_osint(
+    *,
+    phone: str,
+    use_import: bool = True,
+    use_ignorant: bool = True,
+    output=None,
+    force_save=False,
+    no_save=False,
+):
+    from modules.phone_osint import display_phone_osint, gather_phone_osint
+
+    ui.banner()
+    ui.section(i18n.t("rpt_phone_osint"), i18n.t("phone_osint_note"))
+    await utils.init_db()
+
+    async def work(client):
+        return await gather_phone_osint(
+            client, phone, use_import=use_import, use_ignorant=use_ignorant
+        )
+
+    report = await _with_client(work)
+    display_phone_osint(report)
+    ui.maybe_save_json(
+        report,
+        f"output/phone_osint_{datetime.utcnow().strftime('%Y%m%d_%H%M%S')}.json",
+        output=output,
+        force_save=force_save,
+        no_save=no_save,
+        kind="phone",
     )
 
 

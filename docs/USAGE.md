@@ -1,6 +1,7 @@
 # PunkGram — Usage guide
 
-**Version:** `v0.4.2-test` — flood-safe · input-gate · local web UI  
+**Version:** `v0.5.2-test` — session-only artifacts · deep identity · pivot S+M+H+advanced · live/bulk/phone  
+
 **Repo:** [github.com/hackerpunk2019/punkgram](https://github.com/hackerpunk2019/punkgram) · **Author:** [@hackerpunk2019](https://github.com/hackerpunk2019)  
 **Changelog:** [`../CHANGELOG.md`](../CHANGELOG.md)
 
@@ -19,14 +20,15 @@ It uses **your** Telegram account via Telethon and runs **locally**.
 1. **Resolve** the target (`@user`, `t.me/…`, invite `t.me/+…`, dialog title, or numeric id).
 2. **Collect** with modules (profile, members if visible, intel, people-hunt, messages/media…).
 3. **Aggregate** people by `user_id` with **confidence** and **sources**.
-4. **Save** under `output/cases/…` → `dossier.md` + HTML graph + JSON.
-5. **Follow** HIGH / confirmed users → watchlist → hunt / Sherlock pivot.
+4. **Save** under `output/session/<id>/` (or `…/runs/<run>/` for guided cases) → `reports/`, `media/`, `photos/`, `stories/`, `pivot/`, `dossier.md` + HTML.
+5. **Follow** HIGH / confirmed users → watchlist → hunt / Sherlock+Maigret+Holehe (+ advanced OSINT footprint). Soft `@` (contacts/homonym) can still be offered for pivot when no high/medium handles exist.
 
 | Safeguard | Behavior |
 |-----------|----------|
 | **Input gate** | Invalid target/pack/number → error; **no** Telegram search starts |
 | **FloodWait** | No silent sleep loops — skip the step and continue |
-| **Sessions** | After each run, delete `sessions/.../run_*` clones; keep canonical login `.session` |
+| **Investigation sessions** | All recovered files under `output/session/` only (`telegram_osint.db` + `web_jobs/` stay at `output/` root) |
+| **Telethon sessions** | After each run, delete `sessions/.../run_*` clones; keep canonical login `.session` |
 
 ---
 
@@ -67,10 +69,12 @@ API: `GET /api/health`, `POST /api/run/<kind>`, `POST /api/session/reclaim`. Inp
 | **1** Known target | You already have `@` / invite / title / id |
 | **2** Discover | Unknown surface → keyword pack → chain |
 | **3** Monitor | Watch operators — numbered: see list · save · find again |
-| **4** My cases | Reopen dossiers and HTML graphs |
-| **5** Advanced | Single modules |
+| **4** Sessions | Create / open / export `output/session/` workspaces |
+| **5** Advanced | Single modules (+ **12** bulk search · **13** live monitor · **14** phone OSINT) |
 | **6** Guides | Playbooks: how to proceed |
-| **9** System | test / config / language / session cleanup |
+| **7** System | test / config / language / session cleanup |
+
+**Messages keyword:** Advanced → Messages, and guided Known-target step 5, accept an optional keyword filter (empty = recent posts). Profile avatar is stored under `photos/` and mirrored into `media/profile_<id>.jpg`.
 
 **Typical paths**
 

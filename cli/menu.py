@@ -20,6 +20,7 @@ from cli.slug import safe_target_slug
 # Bind runner symbols used by menu helpers
 _run_track_purge = runners._run_track_purge
 _run_pivot = runners._run_pivot
+_offer_monitor_pivot = runners._offer_monitor_pivot
 _run_cybercrime = runners._run_cybercrime
 _run_osint_chain = runners._run_osint_chain
 _run_channel_intel = runners._run_channel_intel
@@ -36,6 +37,9 @@ _run_messages = runners._run_messages
 _run_session_reclaim = runners._run_session_reclaim
 _run_track_show = runners._run_track_show
 _run_media = runners._run_media
+_run_bulk_search = runners._run_bulk_search
+_run_live_monitor = runners._run_live_monitor
+_run_phone_osint = runners._run_phone_osint
 
 def _menu_investigate_discovery():
     """Wizard: pack → chain → case."""
@@ -143,17 +147,27 @@ def _system_menu_loop() -> bool | None:
             continue
 
 
-def _menu_investigate_known():
-    """Wizard: known channel/group/user → case folder."""
+def _menu_investigate_known(preset_target: str | None = None):
+    """Wizard: known channel/group/user → case folder.
+
+    ``preset_target``: seed pasted on the main menu (skip re-prompt).
+    """
     from modules.research_guide import print_playbook
 
     ui.section(i18n.t("inv_known_title"), i18n.t("inv_known_sub"))
     print_playbook("known")
     if not _ensure_session_before_investigation():
         return
-    target = ui.prompt_target_gated(
-        example="@channel | t.me/+INVITE | 'NoName057(16)'"
-    )
+    if preset_target:
+        try:
+            target = resolve_target(preset_target)
+        except click.ClickException:
+            return
+        ui.ok(i18n.t("input_target_ok", target=target))
+    else:
+        target = ui.prompt_target_gated(
+            example="@channel | t.me/+INVITE | 'NoName057(16)'"
+        )
     if not target:
         return
     join_invite = _invite_health_then_ask_join(target)
@@ -216,7 +230,7 @@ def _advanced_menu_loop() -> bool | None:
             i18n.t("choose_option"),
             choices=[
                 "0", "1", "2", "3", "4", "5", "6", "7", "8", "9",
-                "10", "11",
+                "10", "11", "12", "13", "14",
             ],
             default="6",
             guide_text=i18n.t("guide_advanced"),
@@ -537,7 +551,7 @@ def _advanced_menu_loop() -> bool | None:
                 jp = ui.prompt_str(
                     i18n.t("pivot_json"),
                     default="",
-                    empty_hint=ui.guide("output/people_hunt_….json"),
+                    empty_hint=ui.guide("session/reports/…people_hunt….json"),
                 )
                 if jp:
                     json_paths = [jp]
@@ -551,7 +565,7 @@ def _advanced_menu_loop() -> bool | None:
             try:
                 run_async(
                     _run_pivot(
-                        tool="sherlock",
+                        tool="all",
                         source=source,
                         usernames=usernames_cli,
                         json_paths=json_paths,
@@ -570,6 +584,85 @@ def _advanced_menu_loop() -> bool | None:
                 )
             except Exception as e:
                 ui.err(i18n.t("error", e=e))
+            click.echo("")
+            if not ui.prompt_yes_no(i18n.t("return_menu"), default=True):
+                return True
+            continue
+
+        # --- 12 BULK KEYWORD SEARCH ---
+        if choice == "12":
+            ui.section(i18n.t("act_bulk_search"), i18n.t("menu_bulk"))
+            raw_t = ui.prompt_str(i18n.t("bulk_targets_prompt"), default="",
+                                  empty_hint=ui.guide("@a,@b,t.me/c"))
+            targets = [x.strip() for x in raw_t.replace(";", ",").split(",") if x.strip()]
+            raw_k = ui.prompt_str(i18n.t("bulk_keywords_prompt"), default="",
+                                  empty_hint=ui.guide("cc,fraud,drop"))
+            keywords = [x.strip() for x in raw_k.replace(";", ",").split(",") if x.strip()]
+            if not targets or not keywords:
+                ui.warn(i18n.t("input_target_bad"))
+                continue
+            per = ui.prompt_int(i18n.t("bulk_limit_prompt"), 30)
+
+            def _bulk():
+                run_async(
+                    _run_bulk_search(
+                        targets=targets, keywords=keywords, per_query_limit=per,
+                        join_invite=False, output=None, force_save=False, no_save=False,
+                    )
+                )
+
+            _safe_run_investigation("bulk_search", _bulk)
+            click.echo("")
+            if not ui.prompt_yes_no(i18n.t("return_menu"), default=True):
+                return True
+            continue
+
+        # --- 13 LIVE MONITOR ---
+        if choice == "13":
+            ui.section(i18n.t("act_live_monitor"), i18n.t("menu_live"))
+            raw_t = ui.prompt_str(i18n.t("bulk_targets_prompt"), default="",
+                                  empty_hint=ui.guide("@a,@b,t.me/c"))
+            targets = [x.strip() for x in raw_t.replace(";", ",").split(",") if x.strip()]
+            raw_k = ui.prompt_str(i18n.t("bulk_keywords_prompt"), default="",
+                                  empty_hint=ui.guide("cc,fraud (empty=all)"))
+            keywords = [x.strip() for x in raw_k.replace(";", ",").split(",") if x.strip()]
+            if not targets:
+                ui.warn(i18n.t("input_target_bad"))
+                continue
+            dur = ui.prompt_int(i18n.t("live_duration_prompt"), 120)
+
+            def _live():
+                run_async(
+                    _run_live_monitor(
+                        targets=targets, keywords=keywords, duration_s=dur,
+                        join_invite=False, output=None, force_save=False, no_save=False,
+                    )
+                )
+
+            _safe_run_investigation("live_monitor", _live)
+            click.echo("")
+            if not ui.prompt_yes_no(i18n.t("return_menu"), default=True):
+                return True
+            continue
+
+        # --- 14 PHONE OSINT ---
+        if choice == "14":
+            ui.section(i18n.t("act_phone_osint"), i18n.t("menu_phone"))
+            phone = ui.prompt_str(i18n.t("phone_prompt_num"), default="",
+                                  empty_hint=ui.guide("+39..."))
+            if not phone.strip():
+                ui.warn(i18n.t("input_target_bad"))
+                continue
+
+            def _phone():
+                run_async(
+                    _run_phone_osint(
+                        phone=phone.strip(), use_import=True, use_ignorant=True,
+                        output=None, force_save=False, no_save=False,
+                    )
+                )
+
+            _safe_run_investigation("phone_osint", _phone)
             click.echo("")
             if not ui.prompt_yes_no(i18n.t("return_menu"), default=True):
                 return True
@@ -653,9 +746,12 @@ def _advanced_menu_loop() -> bool | None:
                 )
             elif choice == "4":
                 limit = ui.prompt_int(i18n.t("media_limit"), 2)
+                from modules import inv_session
+
+                default_media = str(inv_session.artifact_dir("media"))
                 output_dir = ui.prompt_str(
                     i18n.t("media_dir"),
-                    default="output/media",
+                    default=default_media,
                     show_default=True,
                 )
                 run_async(
@@ -930,26 +1026,10 @@ def _monitor_run_hunt(*, deep: bool = False) -> None:
         )
     )
     ui.ok(i18n.t("monitor_hunt_done"))
-    if ui.prompt_yes_no(i18n.t("inv_offer_pivot"), default=False):
-        run_async(
-            _run_pivot(
-                tool="sherlock",
-                source=None,
-                usernames=[],
-                json_paths=[],
-                limit=3,
-                min_confidence="medium",
-                include_bots=False,
-                concurrency=1,
-                delay=1.0,
-                timeout=60,
-                nsfw=False,
-                output=None,
-                force_save=True,
-                no_save=False,
-                extract_only=False,
-            )
-        )
+    # Pivot offer: pull @ from watchlist; fall back to DB extract (incl. soft/low).
+    run_async(
+        _offer_monitor_pivot(limit=3)
+    )
 
 
 def _menu_sessions():

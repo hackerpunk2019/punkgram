@@ -25,15 +25,27 @@ SESSIONS_ROOT = Path("output/session")
 INDEX_PATH = SESSIONS_ROOT / "_index.json"
 LEGACY_CASES_ROOT = Path("output/cases")
 
+# Subfolders created inside every session / investigation run
+SESSION_LAYOUT = (
+    "reports",
+    "media",
+    "photos",
+    "stories",
+    "files",
+    "pivot",
+    "graphs",
+    "exports",
+)
+
+# Legacy top-level dirs (pre-session) — migrated then deleted
+_LEGACY_ARTIFACT_DIRS = ("media", "photos", "stories", "pivot", "cases", "osint_chain")
+
 # Top-level output paths that are managed / kept (not orphan junk)
+# Recovered intel lives ONLY under output/session/ — no parallel media/photos/pivot trees.
 _KEEP_OUTPUT_NAMES = frozenset(
     {
         "session",
-        "cases",  # migrated then removed
-        "media",
-        "photos",
-        "pivot",
-        "web_jobs",
+        "web_jobs",  # web UI job queue (not OSINT artifacts)
         "telegram_osint.db",
     }
 )
@@ -76,6 +88,52 @@ def ensure_root() -> Path:
             encoding="utf-8",
         )
     return SESSIONS_ROOT
+
+
+def ensure_layout(root: Path | str) -> Path:
+    """Create the standard session subfolders under ``root``."""
+    root = Path(root)
+    root.mkdir(parents=True, exist_ok=True)
+    for sub in SESSION_LAYOUT:
+        (root / sub).mkdir(parents=True, exist_ok=True)
+    return root
+
+
+def workspace_root(*, create_session: bool = True) -> Path:
+    """Active investigation run dir if a case is open, else active session root.
+
+    All recovered media/text/files must land under this tree (never ``output/media`` etc.).
+    """
+    try:
+        import ui as _ui
+
+        ctx = getattr(_ui, "_case_ctx", None) or {}
+        case_dir = str(ctx.get("case_dir") or "").strip()
+        if ctx.get("active") and case_dir:
+            return ensure_layout(case_dir)
+    except Exception:
+        pass
+
+    if create_session:
+        meta = ensure_active_session(name="adhoc", kind="adhoc")
+        return ensure_layout(_session_dir(meta["id"]))
+
+    sid = get_active_id()
+    if not sid:
+        raise RuntimeError("no active investigation session")
+    return ensure_layout(_session_dir(sid))
+
+
+def artifact_dir(kind: str = "media", *, create: bool = True) -> Path:
+    """Resolve ``session|run / <kind>/`` for downloads (media, photos, stories, …)."""
+    key = (kind or "media").strip().strip("/").lower() or "media"
+    if key not in SESSION_LAYOUT and key not in {"media", "photos", "stories", "files", "pivot", "graphs", "exports", "reports"}:
+        key = "files"
+    root = workspace_root(create_session=True)
+    path = root / key
+    if create:
+        path.mkdir(parents=True, exist_ok=True)
+    return path
 
 
 def _read_index() -> dict:
@@ -264,10 +322,7 @@ def create_session(
         session_id = f"{_stamp()}_{slug}_{n}"
         n += 1
 
-    root = _session_dir(session_id)
-    (root / "reports").mkdir(parents=True, exist_ok=True)
-    (root / "media").mkdir(parents=True, exist_ok=True)
-    (root / "graphs").mkdir(parents=True, exist_ok=True)
+    root = ensure_layout(_session_dir(session_id))
 
     meta = {
         "id": session_id,
@@ -530,7 +585,10 @@ def export_session_zip(
     root = _session_dir(sid)
     if not root.is_dir():
         raise FileNotFoundError(f"session not found: {sid}")
-    out = Path(dest) if dest else Path("output") / f"session_export_{sid}_{_stamp()}.zip"
+    if dest:
+        out = Path(dest)
+    else:
+        out = ensure_layout(root) / "exports" / f"session_export_{sid}_{_stamp()}.zip"
     out.parent.mkdir(parents=True, exist_ok=True)
     with zipfile.ZipFile(out, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         for path in sorted(root.rglob("*")):
@@ -557,11 +615,9 @@ def new_investigation_dir(
     """
     active = get_active()
     if active:
-        root = _session_dir(active["id"])
+        root = ensure_layout(_session_dir(active["id"]))
         # optional run subfolder for multiple investigations in one session
-        run = root / "runs" / f"{kind}_{_slug(target)}_{_stamp()}"
-        run.mkdir(parents=True, exist_ok=True)
-        (run / "media").mkdir(exist_ok=True)
+        run = ensure_layout(root / "runs" / f"{kind}_{_slug(target)}_{_stamp()}")
         catalog_add(
             "run_begin",
             str(run.relative_to(root)),
@@ -579,9 +635,64 @@ def new_investigation_dir(
         kind=kind,
         activate=True,
     )
-    root = _session_dir(meta["id"])
     # first investigation writes at session root for clarity
-    return root
+    return ensure_layout(_session_dir(meta["id"]))
+
+
+def migrate_legacy_artifact_dirs() -> dict:
+    """Move leftover ``output/{media,photos,stories,pivot,cases}`` into a session."""
+    ensure_root()
+    moved: list[str] = []
+    skipped: list[str] = []
+    has_payload = False
+    for name in _LEGACY_ARTIFACT_DIRS:
+        src = Path("output") / name
+        if src.is_dir() and any(src.iterdir()):
+            has_payload = True
+            break
+    if not has_payload:
+        # still remove empty husks
+        for name in _LEGACY_ARTIFACT_DIRS:
+            src = Path("output") / name
+            if src.is_dir():
+                try:
+                    src.rmdir()
+                    moved.append(f"{name}/ (empty removed)")
+                except OSError:
+                    skipped.append(str(src))
+        return {"session_id": None, "moved": moved, "skipped": skipped}
+
+    meta = create_session(
+        f"legacy_import_{_stamp()}",
+        label="Import cartelle legacy (media/photos/pivot)",
+        kind="legacy_import",
+        activate=False,
+    )
+    dest_root = ensure_layout(_session_dir(meta["id"]))
+    for name in _LEGACY_ARTIFACT_DIRS:
+        src = Path("output") / name
+        if not src.exists() or not src.is_dir():
+            continue
+        if name == "cases":
+            # cases/ → migrate_legacy_cases handles session registration
+            continue
+        target = dest_root / name
+        target.mkdir(parents=True, exist_ok=True)
+        try:
+            for child in list(src.iterdir()):
+                dest = target / child.name
+                if dest.exists():
+                    dest = target / f"{child.stem}_{_stamp()}{child.suffix}"
+                shutil.move(str(child), str(dest))
+            # remove empty source
+            try:
+                src.rmdir()
+            except OSError:
+                shutil.rmtree(src, ignore_errors=True)
+            moved.append(f"{name}/ → session/{meta['id']}/{name}/")
+        except OSError as e:
+            skipped.append(f"{src}: {e}")
+    return {"session_id": meta["id"], "moved": moved, "skipped": skipped}
 
 
 def migrate_legacy_cases() -> list[str]:
@@ -696,20 +807,21 @@ def list_orphan_leftovers() -> list[Path]:
 
 def cleanup_orphans(*, dry_run: bool = False) -> dict:
     """
-    Migrate legacy cases + delete unmanaged leftovers under ``output/``.
+    Migrate legacy cases/artifact dirs into ``output/session/``, then delete leftovers.
 
-    Keeps: output/session, media, photos, pivot, web_jobs, telegram_osint.db
+    Keeps only: output/session/, output/web_jobs/, output/telegram_osint.db
     """
-    pending_migrate: list[str] = []
+    pending_cases: list[str] = []
     if LEGACY_CASES_ROOT.exists():
-        pending_migrate = [p.name for p in LEGACY_CASES_ROOT.iterdir() if p.is_dir()]
+        pending_cases = [p.name for p in LEGACY_CASES_ROOT.iterdir() if p.is_dir()]
 
-    migrated: list[str] = []
+    migrated_cases: list[str] = []
+    legacy_artifacts: dict = {"session_id": None, "moved": [], "skipped": []}
     if not dry_run:
-        migrated = migrate_legacy_cases()
+        migrated_cases = migrate_legacy_cases()
+        legacy_artifacts = migrate_legacy_artifact_dirs()
 
     orphans = list_orphan_leftovers()
-    # After migrate, cases/ should be gone; re-list orphans
     if not dry_run:
         orphans = list_orphan_leftovers()
 
@@ -724,8 +836,30 @@ def cleanup_orphans(*, dry_run: bool = False) -> dict:
                 deleted.append(str(p))
             except OSError:
                 pass
+        # Explicit purge of legacy artifact husks if still present empty
+        for name in _LEGACY_ARTIFACT_DIRS:
+            husk = Path("output") / name
+            if husk.is_dir():
+                try:
+                    if not any(husk.iterdir()):
+                        husk.rmdir()
+                        deleted.append(str(husk))
+                    else:
+                        shutil.rmtree(husk)
+                        deleted.append(str(husk))
+                except OSError:
+                    pass
+    else:
+        # dry-run: also report legacy dirs as would-be-migrated
+        seen = {str(p) for p in orphans}
+        for name in _LEGACY_ARTIFACT_DIRS:
+            p = Path("output") / name
+            if p.exists() and str(p) not in seen:
+                orphans.append(p)
+
     return {
-        "migrated_cases": migrated if not dry_run else pending_migrate,
+        "migrated_cases": migrated_cases if not dry_run else pending_cases,
+        "migrated_artifacts": legacy_artifacts,
         "orphans_found": [str(p) for p in orphans],
         "orphans_deleted": deleted,
         "dry_run": dry_run,

@@ -76,13 +76,55 @@ def test_cleanup_orphans(session_root, tmp_path):
     junk = out / "people_hunt_orphan.json"
     junk.write_text("{}", encoding="utf-8")
     (out / "fingerprint_x.json").write_text("{}", encoding="utf-8")
-    (out / "media").mkdir(exist_ok=True)
+    legacy_media = out / "media"
+    legacy_media.mkdir(exist_ok=True)
+    (legacy_media / "shot.jpg").write_bytes(b"fake")
     preview = inv_session.cleanup_orphans(dry_run=True)
     assert any("people_hunt_orphan" in p for p in preview["orphans_found"])
     result = inv_session.cleanup_orphans(dry_run=False)
     assert not junk.exists()
-    assert (out / "media").exists()
+    # Legacy output/media is migrated into a session then removed
+    assert not legacy_media.exists()
+    mig = result.get("migrated_artifacts") or {}
+    assert mig.get("session_id")
+    assert (session_root / mig["session_id"] / "media" / "shot.jpg").exists()
     assert (out / "session").exists() or session_root.exists()
+
+
+def test_artifact_dir_under_session(session_root):
+    inv_session.create_session("Artifacts", activate=True)
+    media = inv_session.artifact_dir("media")
+    photos = inv_session.artifact_dir("photos")
+    assert str(session_root) in str(media)
+    assert media.name == "media"
+    assert photos.name == "photos"
+    assert media.is_dir() and photos.is_dir()
+
+
+def test_maybe_save_json_never_writes_loose_output(session_root, monkeypatch):
+    """Runner default_out like output/profile_x.json must land under session/."""
+    import ui
+    import utils
+
+    inv_session.close_active()
+    written: list[str] = []
+
+    def _spy(data, path):
+        written.append(str(path))
+        Path(path).parent.mkdir(parents=True, exist_ok=True)
+        Path(path).write_text("{}", encoding="utf-8")
+
+    monkeypatch.setattr(ui, "prompt_yes_no", lambda *a, **k: True)
+    monkeypatch.setattr(ui, "rule", lambda *a, **k: None)
+    monkeypatch.setattr(ui, "tip", lambda *a, **k: None)
+    monkeypatch.setattr(ui, "ok", lambda *a, **k: None)
+    monkeypatch.setattr(ui, "blank", lambda *a, **k: None)
+    monkeypatch.setattr(utils, "save_json", _spy)
+
+    assert ui.maybe_save_json({"a": 1}, "output/profile_demo.json", force_save=True)
+    assert written
+    assert "output/session" in written[0].replace("\\", "/")
+    assert not Path("output/profile_demo.json").exists()
 
 
 def test_new_investigation_dir_uses_active(session_root):

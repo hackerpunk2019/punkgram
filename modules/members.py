@@ -113,12 +113,16 @@ def display_members(target: str, members: list[dict], preview: int = 50):
         ],
     )
 
+    has_geo = any((m.get("geo") and m.get("geo") != "UNK") for m in members)
+
     staff_table = ui.report_table(i18n.t("tbl_staff"))
     staff_table.add_column("#", style="dim", width=4, justify="right")
     staff_table.add_column(i18n.t("th_role"), style="magenta", width=10)
     staff_table.add_column(i18n.t("th_id"), style="cyan")
     staff_table.add_column(i18n.t("th_username"), style="green")
     staff_table.add_column(i18n.t("th_name"), style="white")
+    if has_geo:
+        staff_table.add_column(i18n.t("th_geo"), style="bold bright_green", width=4, justify="center")
     staff_table.add_column(i18n.t("th_title"), style="yellow")
     staff_table.add_column(i18n.t("th_bot"), justify="center")
 
@@ -133,15 +137,17 @@ def display_members(target: str, members: list[dict], preview: int = 50):
         for i, m in enumerate(staff, 1):
             uname = f"@{m['username']}" if m.get("username") else "-"
             name = f"{m.get('first_name', '')} {m.get('last_name', '')}".strip() or "-"
-            staff_table.add_row(
+            row = [
                 str(i),
                 m.get("role") or "admin",
                 str(m.get("id", "")),
                 uname,
                 name,
-                m.get("admin_title") or "-",
-                "yes" if m.get("is_bot") else "no",
-            )
+            ]
+            if has_geo:
+                row.append(str(m.get("geo") or "?"))
+            row.extend([m.get("admin_title") or "-", "yes" if m.get("is_bot") else "no"])
+            staff_table.add_row(*row)
         ui.report_print(staff_table)
 
     show = regular[:preview]
@@ -152,20 +158,19 @@ def display_members(target: str, members: list[dict], preview: int = 50):
     table.add_column(i18n.t("th_id"), style="cyan")
     table.add_column(i18n.t("th_username"), style="green")
     table.add_column(i18n.t("th_name"), style="white")
+    if has_geo:
+        table.add_column(i18n.t("th_geo"), style="bold bright_green", width=4, justify="center")
     table.add_column(i18n.t("th_role"), style="magenta")
     table.add_column(i18n.t("th_bot"), justify="center")
 
     for i, m in enumerate(show, 1):
         uname = f"@{m['username']}" if m.get("username") else "-"
         name = f"{m.get('first_name', '')} {m.get('last_name', '')}".strip() or "-"
-        table.add_row(
-            str(i),
-            str(m.get("id", "")),
-            uname,
-            name,
-            m.get("role") or "member",
-            "yes" if m.get("is_bot") else "no",
-        )
+        row = [str(i), str(m.get("id", "")), uname, name]
+        if has_geo:
+            row.append(str(m.get("geo") or "?"))
+        row.extend([m.get("role") or "member", "yes" if m.get("is_bot") else "no"])
+        table.add_row(*row)
     ui.report_print(table)
     if len(regular) > preview:
         ui.report_notes(

@@ -844,6 +844,142 @@ async def hunt_forwards(
     return out
 
 
+async def hunt_poll_votes(
+    client: TelegramClient,
+    entity,
+    *,
+    message_limit: int = 60,
+    voters_per_poll: int = 60,
+) -> dict:
+    """messages.GetPollVotes — users who voted in public polls posted in the channel."""
+    from telethon.tl.functions.messages import GetPollVotesRequest
+    from telethon.tl.types import MessageMediaPoll
+
+    out = {"polls_found": 0, "people": [], "errors": []}
+    store: dict[int, dict] = {}
+    peer = await client.get_input_entity(entity)
+    async for msg in client.iter_messages(entity, limit=message_limit):
+        media = getattr(msg, "media", None)
+        if not isinstance(media, MessageMediaPoll):
+            continue
+        out["polls_found"] += 1
+        offset = ""
+        try:
+            while True:
+                res = await client(
+                    GetPollVotesRequest(
+                        peer=peer,
+                        id=msg.id,
+                        limit=voters_per_poll,
+                        option=None,
+                        offset=offset or None,
+                    )
+                )
+                for u in res.users or []:
+                    if isinstance(u, User):
+                        _merge_person(store, _user_row(u, source=f"poll_vote:msg{msg.id}"))
+                offset = getattr(res, "next_offset", None)
+                if not offset:
+                    break
+                await asyncio.sleep(0.2)
+        except FloodWaitError as e:
+            out["errors"].append(f"poll msg={msg.id} FloodWait {e.seconds}s — aborted")
+            break
+        except Exception as e:
+            out["errors"].append(f"poll msg={msg.id} {type(e).__name__}: {e}")
+        await asyncio.sleep(0.15)
+    out["people"] = list(store.values())
+    return out
+
+
+async def hunt_read_participants(
+    client: TelegramClient,
+    entity,
+    *,
+    message_limit: int = 20,
+) -> dict:
+    """messages.GetMessageReadParticipants — who read posts (small groups only)."""
+    from telethon.tl.functions.messages import GetMessageReadParticipantsRequest
+
+    out = {"messages_checked": 0, "reader_ids": [], "people": [], "errors": []}
+    store: dict[int, dict] = {}
+    seen_ids: set[int] = set()
+    peer = await client.get_input_entity(entity)
+    async for msg in client.iter_messages(entity, limit=message_limit):
+        out["messages_checked"] += 1
+        try:
+            res = await client(
+                GetMessageReadParticipantsRequest(peer=peer, msg_id=msg.id)
+            )
+            for pr in res or []:
+                uid = getattr(pr, "user_id", None) or getattr(pr, "peer_id", None)
+                if uid is not None:
+                    seen_ids.add(int(uid))
+        except FloodWaitError as e:
+            out["errors"].append(f"read msg={msg.id} FloodWait {e.seconds}s — aborted")
+            break
+        except Exception as e:
+            # ChatParticipantsRequired / not supported on broadcast — stop early
+            out["errors"].append(f"read msg={msg.id} {type(e).__name__}: {e}")
+            break
+        await asyncio.sleep(0.15)
+    out["reader_ids"] = sorted(seen_ids)
+    for uid in out["reader_ids"][:40]:
+        try:
+            ent = await client.get_entity(uid)
+            if isinstance(ent, User):
+                _merge_person(store, _user_row(ent, source="read_participant"))
+        except Exception:
+            pass
+        await asyncio.sleep(0.1)
+    out["people"] = list(store.values())
+    return out
+
+
+def build_forwards_edgelist(report: dict) -> list[dict]:
+    """Gephi-ready source→target edges from forward provenance.
+
+    source = target channel (the one investigated), target = forward origin.
+    """
+    ch = report.get("channel") or {}
+    src = ch.get("username") and f"@{ch['username']}" or (ch.get("title") or str(ch.get("id") or "target"))
+    fwd = report.get("forwards") or {}
+    edges: list[dict] = []
+    for c in fwd.get("channels") or []:
+        tgt = (
+            f"@{c['username']}" if c.get("username")
+            else (c.get("title") or str(c.get("id") or "?"))
+        )
+        edges.append(
+            {
+                "Source": str(src),
+                "Target": str(tgt),
+                "Weight": int(c.get("forward_count") or 1),
+                "Type": "Directed",
+                "kind": "forward",
+            }
+        )
+    return edges
+
+
+def export_forwards_edgelist_csv(report: dict, path) -> str | None:
+    """Write Gephi CSV (Source,Target,Weight,Type) of the forward graph."""
+    import csv as _csv
+    from pathlib import Path as _Path
+
+    edges = build_forwards_edgelist(report)
+    if not edges:
+        return None
+    p = _Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    with p.open("w", encoding="utf-8", newline="") as f:
+        w = _csv.DictWriter(f, fieldnames=["Source", "Target", "Weight", "Type"])
+        w.writeheader()
+        for e in edges:
+            w.writerow({k: e[k] for k in ("Source", "Target", "Weight", "Type")})
+    return str(p)
+
+
 async def hunt_invite_peek_with_session(
     invite_target: str,
     *,
@@ -1452,6 +1588,54 @@ async def gather_people_hunt(
     else:
         report["api_status"]["forwards"] = "skipped"
 
+    # 8b) Poll voters + read participants (extra identity leaks)
+    if advanced and isinstance(entity, Channel):
+        ui.progress("[8b/10] Poll voters + read participants…")
+        try:
+            pv = await hunt_poll_votes(client, entity, message_limit=min(60, max(message_limit, 40)))
+            report["poll_votes"] = {
+                "polls_found": pv.get("polls_found"),
+                "people_count": len(pv.get("people") or []),
+                "errors": (pv.get("errors") or [])[:5],
+                "people": pv.get("people") or [],
+            }
+            for row in pv.get("people") or []:
+                _merge_person(store, row)
+            report["api_status"]["poll_votes"] = (
+                f"{len(pv.get('people') or [])} voters / {pv.get('polls_found') or 0} polls"
+            )
+            if pv.get("people"):
+                report["notes"].append(
+                    f"Poll votes → {len(pv['people'])} votanti pubblici."
+                )
+        except Exception as e:
+            report["api_status"]["poll_votes"] = f"{type(e).__name__}: {e}"
+
+        # Read participants only meaningful on small (mega)groups, not broadcast
+        if report["channel"].get("megagroup"):
+            try:
+                rp = await hunt_read_participants(client, entity, message_limit=15)
+                report["read_participants"] = {
+                    "messages_checked": rp.get("messages_checked"),
+                    "readers": len(rp.get("reader_ids") or []),
+                    "people_count": len(rp.get("people") or []),
+                    "errors": (rp.get("errors") or [])[:5],
+                    "people": rp.get("people") or [],
+                }
+                for row in rp.get("people") or []:
+                    _merge_person(store, row)
+                report["api_status"]["read_participants"] = (
+                    f"{len(rp.get('people') or [])} readers"
+                    if rp.get("people")
+                    else "empty/unsupported"
+                )
+            except Exception as e:
+                report["api_status"]["read_participants"] = f"{type(e).__name__}: {e}"
+        else:
+            report["api_status"]["read_participants"] = "skipped_broadcast"
+    else:
+        report["api_status"]["poll_votes"] = "skipped"
+
     # 9) Homonym megagroups + GetReplies
     if advanced and isinstance(entity, Channel):
         ui.progress("[9/10] Homonym megagroups + GetReplies…")
@@ -1499,6 +1683,8 @@ async def gather_people_hunt(
         "get_participant",
         "replies",
         "homonym_replies",
+        "poll_vote",
+        "read_participant",
     }
     discovered_ids = list(store.keys())
     confirmed_ids: set[int] = set()
@@ -1633,9 +1819,6 @@ def display_people_hunt(report: dict):
             ("Title", ch.get("title") or report.get("queried_target")),
             ("ID", ch.get("id")),
             (i18n.t("th_geo_full"), geo_txt),
-            ("Broadcast", ch.get("broadcast")),
-            ("Megagroup", ch.get("megagroup")),
-            ("can_view_participants", ch.get("can_view_participants")),
             ("people_found", len(report.get("people") or [])),
         ],
     )
@@ -1697,6 +1880,25 @@ def display_people_hunt(report: dict):
                 ("found", fwd.get("forwards_found")),
                 ("users", fwd.get("people_count")),
                 ("channels", len(fwd.get("channels") or [])),
+            ],
+        )
+    pv = report.get("poll_votes") or {}
+    if pv.get("polls_found"):
+        ui.report_kv(
+            "Poll votes",
+            [
+                ("polls", pv.get("polls_found")),
+                ("voters", pv.get("people_count")),
+            ],
+        )
+    rp = report.get("read_participants") or {}
+    if rp.get("readers"):
+        ui.report_kv(
+            "Read participants",
+            [
+                ("messages_checked", rp.get("messages_checked")),
+                ("readers", rp.get("readers")),
+                ("resolved", rp.get("people_count")),
             ],
         )
     hr = report.get("homonym_replies") or {}
@@ -1782,9 +1984,6 @@ def display_people_hunt(report: dict):
             about or "-",
         )
     ui.report_print(table)
-    extra_notes = []
     if len(people) > 60:
-        extra_notes.append(f"… altri {len(people) - 60} in JSON.")
-    extra_notes.append(i18n.t("open_graph_hint"))
-    ui.report_notes(extra_notes)
+        ui.report_notes([f"… altri {len(people) - 60} in JSON."])
     ui.report_end()
